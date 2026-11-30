@@ -44,6 +44,35 @@ const validId = (id, digits) => {
   const g = +id[0], c = +id.slice(1, digits - 2), n = +id.slice(-2);
   return g >= 1 && g <= 6 && c >= 1 && n >= 1 && n <= 60;
 };
+// 학번 보정: 설정과 다른 자릿수로 쓴 학번을 학년·반·번호로 풀어 설정 자릿수로 맞춘다.
+//   4자리 설정에서 20301 → 2301, 5자리 설정에서 2301 → 20301.
+//   hint('2-3' = 2학년 3반, 그 파일=학급의 다수 학번)가 있으면 애매한 경우(23001, 231 등)도 그 학급에 맞게 추측한다.
+const ID_OK = (g, c, n) => g >= 1 && g <= 6 && c >= 1 && c <= 30 && n >= 1 && n <= 60;
+export function makeId(g, c, n, digits) {
+  if (digits === 5) return `${g}${String(c).padStart(2, '0')}${String(n).padStart(2, '0')}`;
+  return c < 10 ? `${g}${c}${String(n).padStart(2, '0')}` : null; // 4자리로는 10반 이상을 쓸 수 없음
+}
+export function parseIdParts(id, digits) {
+  const d = String(id || '');
+  if (!/^\d+$/.test(d) || d.length !== digits) return null;
+  const g = +d[0], c = +d.slice(1, digits - 2), n = +d.slice(-2);
+  return ID_OK(g, c, n) ? { g, c, n } : null;
+}
+export function normalizeId(raw, digits, hint) {
+  const s = String(raw ?? '').trim();
+  const d = s.replace(/[\s\-_.·]/g, '');
+  if (!/^\d+$/.test(d)) return s.replace(/\s/g, '');
+  const cands = []; // [학년, 반, 번호, 학급 힌트가 맞아야만 쓰는지]
+  if (d.length === 5) cands.push([+d[0], +d.slice(1, 3), +d.slice(3), false], [+d[0], +d[1], +d.slice(2), true]); // 20301 | 23001(번호 3자리)
+  else if (d.length === 4) cands.push([+d[0], +d[1], +d.slice(2), false], [+d[0], +d.slice(1, 3), +d[3], true]); // 2301 | 2115(11반 5번)
+  else if (d.length === 3) cands.push([+d[0], +d[1], +d[2], true]); // 231 = 2학년 3반 1번
+  else if (d.length === 6) cands.push([+d[0], +d.slice(1, 3), +d.slice(3), true]); // 203001
+  const ok = cands.filter(([g, c, n]) => ID_OK(g, c, n) && makeId(g, c, n, digits));
+  const hit = hint && ok.find(([g, c]) => `${g}-${c}` === hint);
+  const pick = hit || ok.find((x) => !x[3]);
+  return pick ? makeId(pick[0], pick[1], pick[2], digits) : d;
+}
+
 export function extractStudentId(text, digits) {
   if (!text) return '';
   const src = String(text);
@@ -58,7 +87,13 @@ export function extractStudentId(text, digits) {
     if (validId(m[1], digits)) return m[1]; // 학년·반·번호 규칙에 맞는 숫자를 우선
     if (!first) first = m[1];
   }
-  return first;
+  if (first) return first;
+  // 다른 자릿수로 쓴 학번(4자리 설정에서 20301 등)도 찾아 설정 자릿수로 바꾼다
+  const other = digits === 5 ? 4 : 5;
+  for (const m of src.matchAll(new RegExp(`(?<!\\d)(\\d{${other}})(?!\\d)`, 'g'))) {
+    if (validId(m[1], other)) { const v = normalizeId(m[1], digits); if (v.length === digits) return v; }
+  }
+  return '';
 }
 
 const NAME_STOP = new Set(['토론', '수행', '평가', '수행평가', '입론', '입론서', '반론', '최종', '제출', '학번', '이름', '성명', '과제', '스캔', '사본', '국어', '찬성', '반대', '개요', '보고서']);
@@ -308,11 +343,11 @@ export function buildGradingPrompt({ prompt, criteria, rubric, notes, idDigits }
     items,
     r.floor != null ? `총점이 ${r.floor}점보다 낮아지면 ${r.floor}점으로 적으세요.` : '',
     r.blank != null ? `백지(내용 없음) 답안지는 총점 ${r.blank}점입니다.` : '',
-    `학번은 ${idDigits}자리(학년 1자리+반+번호 2자리), 이름의 글자가 불명확하면 가장 비슷한 글자로 적으세요.`,
+    `학번은 ${idDigits}자리(학년 1자리+반+번호 2자리)로 적으세요. 학생이 ${idDigits === 4 ? '5자리(예: 20301)' : '4자리(예: 2301)'}로 썼으면 학년·반·번호를 추측해 ${idDigits}자리(${idDigits === 4 ? '2301' : '20301'})로 바꿔 적고, 원래 쓴 값은 studentIdWritten에 적으세요. 이름의 글자가 불명확하면 가장 비슷한 글자로 적으세요.`,
     '글씨를 알아볼 수 없어 판독이 불가하면 status를 "unreadable"로 하세요.',
     '학번·이름은 답안지 첫 쪽 위쪽 칸에서 반드시 읽어 적으세요.',
     '감점 근거는 기준 문장을 옮기지 말고 짧은 핵심 키워드로(예: "주장 누락"). 항목마다 학생이 쓴 답을 answer에 마크다운 목록으로 정리하세요.',
-    '답은 JSON 하나로만: {"studentId":"","name":"","status":"ok|unreadable|blank","scores":[{"name":"항목 이름","score":숫자,"deductions":[{"keyword":"주장 누락","points":-2}],"comment":"","answer":"- 학생 답"}]}',
+    '답은 JSON 하나로만: {"studentId":"","studentIdWritten":"","name":"","status":"ok|unreadable|blank","scores":[{"name":"항목 이름","score":숫자,"deductions":[{"keyword":"주장 누락","points":-2}],"comment":"","answer":"- 학생 답"}]}',
   ].filter((x) => x !== '').join('\n');
 }
 

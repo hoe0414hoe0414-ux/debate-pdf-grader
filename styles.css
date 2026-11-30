@@ -394,3 +394,14 @@ table.grid small.part { display: inline; font-size: 10.5px; color: var(--warn); 
 .vw-part-head { position: sticky; top: -12px; z-index: 1; align-self: stretch; display: flex; justify-content: space-between; align-items: baseline; gap: 10px; background: var(--surface); border-radius: 10px; padding: 8px 12px; font-size: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
 .vw-part-head span { font-weight: 800; color: var(--primary); font-variant-numeric: tabular-nums; }
 .vw-part-head small { font-weight: 500; color: var(--muted); }
+
+/* 빈 번호 줄 + 사유 칸, 학번 보정 표시 */
+table.grid tr.miss-row td { background: repeating-linear-gradient(135deg, transparent 0 8px, var(--bg) 8px 9px); color: var(--muted); }
+table.grid tr.miss-row td.idc { font-weight: 600; }
+table.grid td.miss-cell { padding-top: 4px; padding-bottom: 4px; }
+.absent-in { width: 100%; min-width: 12em; max-width: 26em; font: inherit; font-size: 13px; padding: 4px 8px; border: 1px dashed var(--border); border-radius: 7px; background: var(--surface, #fff); color: var(--text, inherit); }
+.absent-in:focus { outline: none; border-style: solid; border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+.absent-in:not(:placeholder-shown) { border-style: solid; font-weight: 600; }
+.absent-tag { display: inline-block; font-size: 11.5px; font-weight: 700; color: var(--muted); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 1px 7px; margin-left: 4px; vertical-align: 1px; }
+td.miss-name .absent-tag { margin-left: 0; }
+small.idfix { display: inline-block; font-size: 10.5px; font-weight: 700; color: var(--warn); background: var(--warn-soft); border-radius: 5px; padding: 0 5px; margin-left: 4px; vertical-align: 1px; cursor: help; }

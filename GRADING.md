@@ -24,6 +24,8 @@ result.json           (Claude가 씀) 채점 결과 ← 프로그램이 이 파�
 4. 학생마다:
    - **학번·이름은 반드시 답안지에서 읽어 적는다.** 보통 첫 쪽 위쪽 학번·이름 칸에 있다. 비워 두면 결과표에 ‘판독 전’으로 남는다.
      - 학번은 `idRule`을 따른다(예: 5자리 20301 = 2학년 03반 01번). “2학년 3반 1번”처럼 쓰여 있으면 학번으로 바꾼다.
+     - **자릿수 보정**: 학생이 `idDigits`와 다른 자릿수로 썼으면 학년·반·번호를 추측해 `idDigits` 자리로 바꿔 `studentId`에 적고, 답안지에 적힌 원래 값은 `studentIdWritten`에 적는다. 예) 4자리 설정에서 `20301` → `2301`, 5자리 설정에서 `2301` → `20301`. 파일 하나 = 학급 하나이므로, 애매하면(예: `23001`) 같은 파일 다른 학생들의 학년·반에 맞춘다(2학년 3반 파일이면 `2301`). 자릿수가 맞으면 `studentIdWritten`은 비운다.
+     - 결석·전학 등으로 **빠진 번호의 학생은 만들지 않는다.** 프로그램이 결과표에 빈 줄을 만들고 선생님이 사유를 적는다.
      - 이름 글자가 불명확하면 가장 비슷한 글자로 적는다. 학번만 보이면 학번만 적는다.
    - **점수**: 그 영역의 `criteriaText`(선생님 기준 전문)와 `gradingPrompt`를 그대로 따른다. `items[].name`과 **똑같은 이름**으로 항목별 점수를 적는다.
      - `rubric.mode`가 `deduct`(감점식)이면 항목 점수 = 그 항목에서 감점한 합계를 **음수**로(감점 없으면 0). 총점 = `rubric.max` + 감점 합계, `rubric.floor`보다 낮으면 `rubric.floor`.
@@ -36,12 +38,12 @@ result.json           (Claude가 씀) 채점 결과 ← 프로그램이 이 파�
 5. 모두 끝나면 같은 폴더에 `result.json`을 쓰고(아래 양식), `status.json`을 `{"state":"done"}`으로 고친다.
 6. 학생 개인정보가 담긴 PDF와 결과를 이 폴더 밖이나 인터넷으로 보내지 않는다. PDF는 고치지 않는다.
 
-## result.json 양식 (version 2)
+## result.json 양식 (version 3)
 
 ```json
 {
   "format": "debate-pdf-grader-result",
-  "version": 2,
+  "version": 3,
   "requestId": "request.json의 requestId 그대로",
   "gradedAt": "2026-11-25T12:00:00+09:00",
   "grader": "Claude",
@@ -57,6 +59,7 @@ result.json           (Claude가 씀) 채점 결과 ← 프로그램이 이 파�
         {
           "pages": [1, 2],
           "studentId": "10101",
+          "studentIdWritten": "",
           "name": "김토론",
           "status": "ok",
           "scores": [
@@ -80,7 +83,8 @@ result.json           (Claude가 씀) 채점 결과 ← 프로그램이 이 파�
 - `status`: `ok` | `unreadable` | `blank`
 - `layout`: `duplex`(2쪽=1명) | `simplex`(1쪽=1명) | `set`(3쪽 이상 세트 — 학생마다 `pages`로 구분)
 - `total`은 참고용입니다. 프로그램이 항목 점수와 기준(만점·최저점)으로 다시 계산합니다.
-- 버전 1 결과(`deductions`·`answer` 없음)도 계속 읽을 수 있습니다.
+- `studentIdWritten`: 학번 자릿수를 바꿨을 때만 원래 적힌 값(예: 4자리 설정에서 `"20301"`), 아니면 빈 문자열.
+- 버전 1·2 결과(`deductions`·`answer`·`studentIdWritten` 없음)도 계속 읽을 수 있습니다.
 - 예시: [`examples/result.example.json`](examples/result.example.json)
 
 ## Claude 채팅으로 할 때

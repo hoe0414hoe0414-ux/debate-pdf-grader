@@ -6,7 +6,7 @@
 export const REQUEST_FORMAT = 'debate-pdf-grader-request';
 export const REQUEST_VERSION = 2;
 export const RESULT_FORMAT = 'debate-pdf-grader-result';
-export const RESULT_VERSION = 2;
+export const RESULT_VERSION = 3;
 export const REQUESTS_DIR = '채점요청';
 
 export const safeName = (s) => String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+$/g, '').slice(0, 80) || '이름없음';
@@ -129,6 +129,7 @@ export function normalizeResult(obj) {
         idx: i + 1,
         pages: Array.isArray(s.pages) ? s.pages.map(Number).filter((n) => n > 0) : [],
         studentId: String(s.studentId ?? '').replace(/\s/g, ''),
+        studentIdWritten: String(s.studentIdWritten ?? '').replace(/\s/g, ''), // v3: 보정 전 답안지에 적힌 학번 (v1·v2는 빈 값)
         name: String(s.name ?? '').trim(),
         status: ['ok', 'unreadable', 'blank'].includes(s.status) ? s.status : 'ok',
         // v2: deductions(감점 키워드), answer(그 항목에 학생이 쓴 답) — v1 파일에는 없으므로 빈 값

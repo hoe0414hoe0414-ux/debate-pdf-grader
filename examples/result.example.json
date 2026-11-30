@@ -1,6 +1,6 @@
 {
   "format": "debate-pdf-grader-result",
-  "version": 2,
+  "version": 3,
   "requestId": "20261125-090000",
   "gradedAt": "2026-11-25T09:10:00+09:00",
   "grader": "Claude",
@@ -13,7 +13,7 @@
       "layout": "duplex",
       "students": [
         {
-          "pages": [1, 2], "studentId": "10102", "name": "이논리", "status": "ok",
+          "pages": [1, 2], "studentId": "10102", "studentIdWritten": "1102", "name": "이논리", "status": "ok",
           "scores": [
             { "name": "나의 주장", "score": 0, "deductions": [], "answer": "- 입장: **찬성**\n- 원자력 발전을 확대해야 한다" },
             { "name": "핵심 주장(총 3개의 주장)", "score": -2, "deductions": [{ "keyword": "주장 개수 오류", "points": -2 }], "answer": "1. 탄소 배출이 적다\n2. 발전 단가가 낮다" },

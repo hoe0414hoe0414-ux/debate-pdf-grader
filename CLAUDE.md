@@ -18,6 +18,7 @@
 |---|---|
 | 1 | `format`, `version`, `exportedAt`, `idDigits`(4/5), `sections[]` = `{name, criteriaText, criteriaDraft?, layoutDefault(auto/duplex/simplex), notes}`. 영역 탭 이전 형식(`{idDigits, criteriaText, notes}`)도 ‘평가 1’로 불러옴. |
 | 2 | v1 + `sections[].keywords`(파일 이름 키워드, 쉼표 구분 문자열 — 업로드 PDF를 영역에 자동 분류. 예: `1차시, 입론`). v1 파일은 빈 값. |
+| 3 | v2 + `absences`(결과표 빈 번호 사유 `{"학년-반-번호": "전학"}`, 예: `"2-3-5"`). v1·v2 파일엔 없음 → 불러올 때 지금 사유를 그대로 둠. 브라우저에서는 `dpg.settings.v2`의 `absences`에 저장. |
 
 참고: 결과표 항목·채점 방식(배점식/감점식, 만점, 최저점, 백지 점수)은 `criteriaText`에서 매번 다시 해석하므로 설정 파일에 따로 저장하지 않는다. 올린 PDF·채점 결과·직접 고친 점수는 브라우저 IndexedDB `dpg-data`(meta/blob)에 자동 저장되며 설정 파일에 들어가지 않는다(GitHub에도 저장 안 함).
 
@@ -32,5 +33,6 @@ API 키 없이 Claude(구독)가 채점한다. 앱이 요청(`request.json` + PD
 | 요청 | 2 | v1 + `items[].deductions[].keyword`(감점 규칙의 짧은 키워드 제안), `files[].pagesPerStudent`(프로그램이 찾은 한 학생의 쪽수), `files[].layout`에 `set`(3쪽 이상 세트) 가능 |
 | 결과 | 1 | `format`, `version`, `requestId`, `gradedAt`, `grader`, `files[]`={fileId,name,section,sectionId,pages,layout,students[]={pages,studentId,name,status(ok/unreadable/blank),scores[]={name,score,comment},total,comment}} |
 | 결과 | 2 | v1 + `scores[].deductions[]`={keyword,points}(감점 핵심 키워드), `scores[].answer`(그 항목에 학생이 쓴 답, 마크다운), `students[].answer`(답안 전체, 선택). v1 파일은 빈 값으로 읽음. |
+| 결과 | 3 | v2 + `students[].studentIdWritten`(다른 자릿수로 써서 `studentId`를 설정 자릿수로 바꿨을 때 원래 적힌 값). v1·v2는 빈 값. 앱도 `normalizeId()`(grader.js)로 표시할 때 다시 보정함. |
 
 채점 폴더 구조: `<연결 폴더>/채점요청/<requestId>/{request.json, GRADING.md, pdf/…, status.json, result.json}`, 도우미 신호 `채점요청/helper.json`. 도우미: `helper/grading-helper.ps1`(+`install-launcher.ps1`, `start-helper.bat`=‘채점 도우미 켜기.bat’, `stop-helper.bat`=‘채점 도우미 끄기.bat’, 폴더 연결·앱 열 때 자동 복사)이 `claude -p`로 채점. 켜기 한 번이면 바탕화면 바로가기가 `helper/launch.vbs`(도우미 숨김 실행 + 웹 열기)로 바뀜 → 프로그램과 같이 켜짐. 앱이 20초마다 `채점요청/app.json`(창 닫을 때 `closed:true`)을 쓰고, 도우미는 closed 25초 지속 또는 3분 무소식이면 종료(시작 후 10분은 대기). 사장님 요청: PC 시작 자동 실행은 쓰지 않음. 중복 실행은 뮤텍스로 막음.
