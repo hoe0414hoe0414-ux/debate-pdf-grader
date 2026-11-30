@@ -1,6 +1,6 @@
-import { parseCriteria, criteriaSignature, computeTotal, defaultRubric, shortReason, EXAMPLE_CRITERIA } from './criteria.js?v=10';
-import { gradeFile, loadPdfjs, openPdf, GradeError, extractStudentId, extractName, buildGradingPrompt } from './grader.js?v=10';
-import * as bridge from './bridge.js?v=10';
+import { parseCriteria, criteriaSignature, computeTotal, defaultRubric, shortReason, EXAMPLE_CRITERIA } from './criteria.js?v=11';
+import { gradeFile, loadPdfjs, openPdf, GradeError, extractStudentId, extractName, buildGradingPrompt, normalizeId, makeId, parseIdParts } from './grader.js?v=11';
+import * as bridge from './bridge.js?v=11';
 
 const LAYOUTS = { auto: '자동', duplex: '양면', simplex: '단면', set: '여러 쪽' };
 const layoutLabel = (r) => (r?.layout === 'set' && r.per ? `${r.per}쪽씩` : LAYOUTS[r?.layout] || '');
@@ -51,13 +51,20 @@ function hydrate(sec, wasSaved) {
 }
 const rubricOf = (sec) => sec.rubric || defaultRubric(sec.criteria);
 
+// 빈 번호 사유: { '2-3-5': '전학' } (학년-반-번호 → 사유). 학번 자릿수와 상관없이 쓰려고 학년-반-번호로 보관
+const ABSENT_KEY_RE = /^[1-6]-\d{1,2}-\d{1,2}$/;
+function cleanAbsences(obj) {
+  const out = {};
+  if (obj && typeof obj === 'object') for (const [k, v] of Object.entries(obj)) if (ABSENT_KEY_RE.test(k) && typeof v === 'string' && v.trim()) out[k] = v.trim().slice(0, 40);
+  return out;
+}
 function loadSettings() {
   const v2 = store.get(KEY);
   if (v2 && Array.isArray(v2.sections) && v2.sections.length) {
     const seen = new Set();
     const sections = v2.sections.slice(0, MAX_SECTIONS).map((s, i) => hydrate(makeSection((s && s.name) || `평가 ${i + 1}`, s || {}), !!(s && (s.savedAt || s.criteria?.length))))
       .map((s) => { if (seen.has(s.id)) s.id = newSecId(); seen.add(s.id); return s; });
-    return { idDigits: v2.idDigits === 4 ? 4 : 5, sections, activeSec: v2.activeSec };
+    return { idDigits: v2.idDigits === 4 ? 4 : 5, sections, activeSec: v2.activeSec, absences: cleanAbsences(v2.absences) };
   }
   // 예전 버전(영역 하나) 설정을 첫 번째 영역으로 옮긴다
   const v1 = store.get(OLD_KEY) || {};
@@ -65,13 +72,14 @@ function loadSettings() {
   hydrate(sec, !!sec.criteriaText.trim());
   const oldDraft = store.get(OLD_DRAFT_KEY);
   if (typeof oldDraft === 'string') { store.set(draftKey(sec.id), oldDraft); store.del(OLD_DRAFT_KEY); }
-  return { idDigits: v1.idDigits === 4 ? 4 : 5, sections: [sec], activeSec: sec.id };
+  return { idDigits: v1.idDigits === 4 ? 4 : 5, sections: [sec], activeSec: sec.id, absences: {} };
 }
 
 const loaded = loadSettings();
 const state = {
   idDigits: loaded.idDigits,
   sections: loaded.sections,
+  absences: loaded.absences || {}, // 결과표 빈 번호의 사유 (자퇴·전학·미응시 등)
   activeSec: loaded.sections.some((s) => s.id === loaded.activeSec) ? loaded.activeSec : loaded.sections[0].id, // 설정·업로드 화면에서 고른 영역
   files: new Map(),   // id -> 파일 항목
   order: [],          // 정렬된 id 목록 (영역 순서 → 파일 이름 순)
@@ -92,6 +100,7 @@ function persist() {
   return store.set(KEY, {
     idDigits: state.idDigits,
     activeSec: state.activeSec,
+    absences: state.absences,
     sections: state.sections.map(({ id, name, criteriaText, criteria, savedAt, notes, layoutDefault, keywords }) => ({ id, name, criteriaText, criteria: criteria.map(({ name: n, points }) => ({ name: n, points })), savedAt, notes, layoutDefault, keywords })),
   });
 }
@@ -685,7 +694,22 @@ const studentLabel = (f, st) => st.name || '';
 const editOf = (f, st) => f.edits?.[st.idx];
 const hasEdit = (e) => !!e && (Object.keys(e.scores || {}).length > 0 || e.total != null || e.studentId != null || e.name != null);
 const valOf = (f, st, c) => { const e = editOf(f, st); if (e?.scores && c.name in e.scores) return e.scores[c.name]; return st.status === 'success' ? scoreOf(st, c) : undefined; };
-const idOf = (f, st) => editOf(f, st)?.studentId ?? st.studentId ?? '';
+// 학번: 답안지에 적힌 값(또는 직접 고친 값)을 설정 자릿수로 보정 (4자리 설정에서 20301 → 2301). 애매하면 그 학급(파일)에 맞춰 추측
+const rawIdOf = (f, st) => String(editOf(f, st)?.studentId ?? st.studentId ?? '');
+const baseIdOf = (f, st) => normalizeId(rawIdOf(f, st), state.idDigits);
+const idOf = (f, st) => {
+  const raw = rawIdOf(f, st);
+  if (!raw) return '';
+  const cls = fileClass(f);
+  return normalizeId(raw, state.idDigits, /^\d+-\d+$/.test(cls) ? cls : null);
+};
+// 보정했으면 답안지에 원래 적힌 학번 (아니면 '')
+const writtenIdOf = (f, st) => {
+  const id = idOf(f, st);
+  if (!id) return '';
+  const w = editOf(f, st)?.studentId != null ? rawIdOf(f, st) : (st.idWritten || rawIdOf(f, st));
+  return w && w.replace(/\s/g, '') !== id ? w : '';
+};
 const nameOf = (f, st) => editOf(f, st)?.name ?? studentLabel(f, st);
 const scoreEdited = (f, st) => Object.keys(editOf(f, st)?.scores || {}).length > 0;
 function totalEff(f, st, sec) {
@@ -783,6 +807,7 @@ function renderResults() {
   if (menuFor) refreshMenu();
 
   if (editing && body.contains(editing)) return; // 칸을 고치는 중에는 표를 그대로 둔다
+  if (document.activeElement?.classList?.contains('absent-in') && body.contains(document.activeElement)) { absentDirty = true; return; } // 빈 번호 사유를 적는 중
   // 채점 중 표가 다시 그려져도 보고 있던 스크롤 위치를 유지
   const viewKey = `${sel.kind}|${sel.sec || ''}|${sel.file || ''}|${sel.cls || ''}`;
   const prevWraps = [...body.querySelectorAll('.table-wrap')];
@@ -795,6 +820,14 @@ function renderResults() {
   if (keep) body.querySelectorAll('.table-wrap').forEach((w, i) => { if (keep[i]) { w.scrollTop = keep[i][0]; w.scrollLeft = keep[i][1]; } });
 }
 
+let absentDirty = false;
+function setAbsent(key, v) {
+  v = String(v || '').trim().slice(0, 40);
+  if (v === (state.absences[key] || '')) return false;
+  if (v) state.absences[key] = v; else delete state.absences[key];
+  persist();
+  return true;
+}
 const edCell = (f, st, field, html, cls, orig) => {
   const e = editOf(f, st);
   const edited = field === 'id' ? e?.studentId != null : field === 'name' ? e?.name != null : field === 'total' ? e?.total != null : e?.scores && field.slice(2) in e.scores;
@@ -824,12 +857,54 @@ const idCells = (f, st) => {
 // 결과표의 학번·이름 칸: 누르면 그 학생의 채점 분석이 열린다 (학번·이름 고치기는 분석 창에서)
 const idLinks = (f, st) => {
   const scan = st.mode === 'scan' || st.mode === 'claude';
-  const cell = (v, cls) => `<td class="${cls} stl"><button type="button" class="linkish" data-open-st="${f.id}|${st.idx}" title="이 학생의 채점 분석 보기">${v ? esc(v) : scan ? UNREAD : '–'}</button></td>`;
-  return cell(idOf(f, st), 'idc') + cell(nameOf(f, st), 'namec');
+  const cell = (v, cls, extra = '') => `<td class="${cls} stl"><button type="button" class="linkish" data-open-st="${f.id}|${st.idx}" title="이 학생의 채점 분석 보기">${v ? esc(v) : scan ? UNREAD : '–'}</button>${extra}</td>`;
+  return cell(idOf(f, st), 'idc', idFixTag(writtenIdOf(f, st))) + cell(nameOf(f, st), 'namec');
 };
+const idFixTag = (w) => (w ? `<small class="idfix" title="답안지에는 ‘${esc(w)}’로 적혀 있어 학년·반·번호를 추측해 바꿨어요">보정</small>` : '');
+
+// ── 빈 번호: 학급(파일)마다 1번부터 가장 큰 번호까지 중 결과에 없는 번호 → 빈 줄 + 사유 칸 ──
+const absentKey = (p) => `${p.g}-${p.c}-${p.n}`;
+// byCls: Map(학급 '2-3' → Set(번호)) → [{id, cls, key, n}]
+function missingFrom(byCls) {
+  const out = [];
+  for (const [cls, nums] of byCls) {
+    if (!nums.size) continue;
+    const [g, c] = cls.split('-').map(Number);
+    let max = Math.max(...nums);
+    for (const k of Object.keys(state.absences)) { const [kg, kc, kn] = k.split('-').map(Number); if (kg === g && kc === c && kn <= 60) max = Math.max(max, kn); } // 마지막 번호가 빠진 경우도 사유를 적었으면 보이게
+    for (let n = 1; n <= max; n++) {
+      if (nums.has(n)) continue;
+      const id = makeId(g, c, n, state.idDigits);
+      if (id) out.push({ id, cls, n, key: absentKey({ g, c, n }) });
+    }
+  }
+  return out;
+}
+const addNum = (byCls, id) => { const p = parseIdParts(id, state.idDigits); if (!p) return; const k = `${p.g}-${p.c}`; if (!byCls.has(k)) byCls.set(k, new Set()); byCls.get(k).add(p.n); };
+// 한 영역(또는 한 파일)의 빈 번호. 파일 = 학급이므로 그 파일의 학급(다수 학번)에 속한 번호만 센다
+function missingInFiles(ids) {
+  const byCls = new Map(), fileOf = new Map();
+  for (const id of ids) {
+    const f = state.files.get(id);
+    if (!f?.result) continue;
+    const cls = fileClass(f);
+    if (!/^\d+-\d+$/.test(cls)) continue;
+    if (!byCls.has(cls)) byCls.set(cls, new Set());
+    if (!fileOf.has(cls)) fileOf.set(cls, f);
+    for (const st of f.result.students) { const v = idOf(f, st); if (classOfId(v) === cls) addNum(byCls, v); }
+  }
+  return missingFrom(byCls).map((m) => ({ ...m, f: fileOf.get(m.cls) }));
+}
+const ABSENT_PH = '빈 번호 · 사유 적기 (예: 자퇴, 전학, 미응시)';
+const absentInput = (m) => `<input type="text" class="absent-in" data-absent="${m.key}" value="${esc(state.absences[m.key] || '')}" placeholder="${ABSENT_PH}" maxlength="40" list="absent-reasons" aria-label="${esc(m.id)} 빈 번호 사유" autocomplete="off">`;
+// cols: 학번·이름 다음 칸들. before = 사유 칸 앞에 둘 칸(학급·쪽 등), span = 사유 칸이 차지할 칸 수
+const missRow = (m, before, span) => `<tr class="miss-row"><td class="idc">${esc(m.id)}</td><td class="namec miss-name">${state.absences[m.key] ? `<span class="absent-tag">${esc(state.absences[m.key])}</span>` : '<span class="muted">빈 번호</span>'}</td>${before}<td colspan="${span}" class="miss-cell">${absentInput(m)}</td><td class="vcell"></td></tr>`;
+// 학생 줄과 빈 번호 줄을 학번 순으로 섞는다 (학번 없는 학생은 맨 뒤, 원래 순서 유지)
+const mergeById = (rows) => rows.map((r, i) => ({ ...r, i })).sort((a, b) => (!a.id !== !b.id ? (a.id ? -1 : 1) : collator.compare(a.id || '', b.id || '') || a.i - b.i)).map((r) => r.h);
+
 const viewBtn = (f, st) => `<td class="vcell"><button type="button" class="btn tiny" data-open-st="${f.id}|${st.idx}" title="이 학생의 채점 근거·답안${f.file ? '·답안지' : ''} 보기">분석</button></td>`;
 
-const FOOT = `<p class="muted foot">※ 학번·이름을 누르면 그 학생의 채점 분석(항목별 근거·답안·답안지)이 한 명씩 나와요. ←/→ 키로 다음 학생으로 넘길 수 있어요. ‘판독 전’·‘채점 전’은 손글씨 스캔본이라 아직 Claude가 채점하지 않은 학생이에요. 빨간색 ${BAD}는 글씨를 판독하지 못한 경우예요. 점수 칸을 누르면 직접 고칠 수 있어요(고친 칸은 노란색, 학번·이름은 분석 창에서 고쳐요).</p>`;
+const FOOT = `<p class="muted foot">※ 학번·이름을 누르면 그 학생의 채점 분석(항목별 근거·답안·답안지)이 한 명씩 나와요. ←/→ 키로 다음 학생으로 넘길 수 있어요. ‘판독 전’·‘채점 전’은 손글씨 스캔본이라 아직 Claude가 채점하지 않은 학생이에요. 빨간색 ${BAD}는 글씨를 판독하지 못한 경우예요. 점수 칸을 누르면 직접 고칠 수 있어요(고친 칸은 노란색, 학번·이름은 분석 창에서 고쳐요). 학급마다 빠진 번호는 빈 줄로 보여 주니 사유(자퇴·전학·미응시 등)를 적어 두세요. 학번 옆 ‘보정’은 다른 자릿수로 쓴 학번을 바꾼 것이에요.</p>`;
 
 // 한 영역의 모든 학생을 한 표로 (영역마다 채점 항목이 달라서 표를 영역별로 나눈다)
 function renderSectionTable(sec) {
@@ -840,7 +915,10 @@ function renderSectionTable(sec) {
   if (!ids.length) return `${title}<div class="empty">이 영역에 올린 파일이 없어요. <a href="#files" data-go-sec="${sec.id}">업로드 파일</a>에서 올려 주세요.</div>`;
   if (!crit.length) return `${title}<div class="empty">‘${esc(secName(sec))}’의 채점 기준이 아직 저장되지 않았어요. <a href="#settings" data-go-sec="${sec.id}">설정</a>에서 저장하면 바로 채점돼요.</div>`;
   const head = `<tr><th>학번</th><th>이름</th><th>학급</th><th>쪽</th>${crit.map((x) => `<th class="num">${critHead(sec, x)}</th>`).join('')}<th class="num">${totalHead(sec)}</th><th class="vcell"></th></tr>`;
-  const rows = studentsOf(ids).map(({ f, st }) => `<tr class="st-click" data-open-st="${f.id}|${st.idx}">${idLinks(f, st)}<td class="cls"><button type="button" class="linkish" data-open-file="${f.id}" title="${esc(fileTitle(f))}">${esc(fileTitle(f))}</button></td><td class="pg">${esc(st.pageLabel || '–')}</td>${scoreCells(f, st, sec)}${viewBtn(f, st)}</tr>`);
+  const rows = mergeById([
+    ...studentsOf(ids).map(({ f, st }) => ({ id: idOf(f, st), h: `<tr class="st-click" data-open-st="${f.id}|${st.idx}">${idLinks(f, st)}<td class="cls"><button type="button" class="linkish" data-open-file="${f.id}" title="${esc(fileTitle(f))}">${esc(fileTitle(f))}</button></td><td class="pg">${esc(st.pageLabel || '–')}</td>${scoreCells(f, st, sec)}${viewBtn(f, st)}</tr>` })),
+    ...missingInFiles(ids).map((m) => ({ id: m.id, h: missRow(m, `<td class="cls"><button type="button" class="linkish" data-open-file="${m.f.id}">${esc(fileTitle(m.f))}</button></td><td class="pg">–</td>`, crit.length + 1) })),
+  ]);
   for (const id of ids) {
     const f = state.files.get(id);
     if (f.result) continue;
@@ -865,7 +943,7 @@ function classOfName(name) {
 }
 function fileClass(f) {
   const cnt = new Map();
-  for (const st of f.result?.students || []) { const k = classOfId(idOf(f, st)); if (k) cnt.set(k, (cnt.get(k) || 0) + 1); }
+  for (const st of f.result?.students || []) { const k = classOfId(baseIdOf(f, st)); if (k) cnt.set(k, (cnt.get(k) || 0) + 1); }
   let best = null, n = 0;
   for (const [k, v] of cnt) if (v > n) { best = k; n = v; }
   return best || classOfName(f.name) || `파일:${fileTitle(f)}`;
@@ -899,6 +977,14 @@ function combineStudents() {
   }
   return [...recs.values()].sort((a, b) => (!a.id !== !b.id ? (a.id ? -1 : 1) : collator.compare(a.id, b.id) || collator.compare(a.cls, b.cls) || collator.compare(a.name, b.name)));
 }
+// 전체 결과표의 빈 번호: 어느 영역에도 없는 번호
+function combinedMissing(recs) {
+  const byCls = new Map();
+  for (const r of recs) if (classOfId(r.id) && !byCls.has(r.cls)) byCls.set(r.cls, new Set());
+  for (const r of recs) addNum(byCls, r.id);
+  return missingFrom(byCls);
+}
+const absentOfRec = (r) => { const p = parseIdParts(r.id, state.idDigits); return p ? state.absences[absentKey(p)] || '' : ''; };
 function classList(recs) {
   const m = new Map();
   for (const r of recs) m.set(r.cls, (m.get(r.cls) || 0) + 1);
@@ -927,12 +1013,16 @@ function renderCombined(cls) {
   const list = cls ? all.filter((r) => r.cls === cls) : all;
   const waiting = state.order.filter((id) => !state.files.get(id).result).length;
   const maxSum = secs.reduce((a, s) => a + (rubricOf(s).max || 0), 0);
-  const title = `<div class="sec-title"><h2>전체 결과표 · ${cls ? esc(clsLabel(cls)) : '모든 학급'}</h2><span class="muted">학생 ${list.length}명 · ${secs.map((s) => esc(secName(s))).join(' + ')} 합산</span></div>`;
+  const nMiss = combinedMissing(all).filter((m) => !cls || m.cls === cls).length;
+  const title = `<div class="sec-title"><h2>전체 결과표 · ${cls ? esc(clsLabel(cls)) : '모든 학급'}</h2><span class="muted">학생 ${list.length}명${nMiss ? ` · 빈 번호 ${nMiss}개` : ''} · ${secs.map((s) => esc(secName(s))).join(' + ')} 합산</span></div>`;
   const note = waiting ? `<div class="notice">아직 읽지 않은 파일이 ${waiting}개 있어요. 다 읽으면 합계에 더해져요.</div>` : '';
   if (!list.length) return `<div class="stack">${title}${note}<div class="empty">${cls ? '이 학급의 학생이 없어요. 위의 ‘전체 결과표 ▾’에서 다른 학급을 골라 주세요.' : '아직 학생 점수가 없어요.'}</div></div>`;
   const head = `<tr><th>학번</th><th>이름</th>${cls ? '' : '<th>학급</th>'}${secs.map((s) => `<th class="num"><span class="th-name">${esc(secName(s))}</span><small>${fmt(rubricOf(s).max)}점</small></th>`).join('')}<th class="num"><span class="th-name">합계</span><small>${fmt(maxSum)}점</small></th><th class="vcell"></th></tr>`;
-  const rows = list.map((r) => {
+  const miss = combinedMissing(all).filter((m) => !cls || m.cls === cls);
+  const rows = mergeById(list.map((r) => {
     const { cells, sum, missing, wait } = combinedRow(r, secs);
+    const ab = absentOfRec(r);
+    const abTag = ab && missing.length ? ` <span class="absent-tag" title="빈 번호 사유 (${esc(missing.join(', '))} 결과 없음)">${esc(ab)}</span>` : '';
     const first = cells.find((x) => x.it)?.it;
     const open = ` data-rec="${esc(r.key)}"`;
     const scan = first && (first.st.mode === 'scan' || first.st.mode === 'claude');
@@ -941,9 +1031,9 @@ function renderCombined(cls) {
     const sc = cells.map((x) => `<td class="num${x.c.state === 'bad' ? ' bad' : x.c.state !== 'ok' ? ' pending' : ''}"${x.it ? ` data-rec="${esc(r.key)}" data-rec-sec="${x.s.id}" title="${esc(secName(x.s))} 채점 분석 보기"` : ' title="이 영역 결과에 없는 학생이에요"'}>${x.c.html}</td>`).join('');
     const part = sum != null && missing.length ? ` <small class="part" title="빠진 영역: ${esc(missing.join(', '))}">일부</small>` : '';
     const tot = sum == null ? (wait ? '<span class="wait-tag">채점 전</span>' : '–') : `${fmt(sum)}${part}`;
-    return `<tr class="st-click"${open}><td class="idc stl">${link(r.id)}</td><td class="namec stl">${link(r.name)}${dup}</td>${cls ? '' : `<td class="cls">${esc(clsLabel(r.cls))}</td>`}${sc}<td class="num total${sum == null ? ' pending' : ''}">${tot}</td><td class="vcell"><button type="button" class="btn tiny"${open}>분석</button></td></tr>`;
-  }).join('');
-  const foot = `<p class="muted foot">※ 같은 학번이면 같은 학생으로 보고 영역 점수를 더해요. 학번을 못 읽은 학생은 같은 학급·같은 이름이면 합쳐요. ‘–’는 그 영역 결과에 없는 학생, ‘일부’는 빠진 영역이 있어 일부만 더한 합계예요. 학생을 누르면 모든 영역의 답안지와 영역별 점수·채점 근거가 한 창에 이어서 나와요. 점수를 고치려면 영역 탭에서 고쳐 주세요.</p>`;
+    return { id: r.id, h: `<tr class="st-click"${open}><td class="idc stl">${link(r.id)}</td><td class="namec stl">${link(r.name)}${dup}${abTag}</td>${cls ? '' : `<td class="cls">${esc(clsLabel(r.cls))}</td>`}${sc}<td class="num total${sum == null ? ' pending' : ''}">${tot}</td><td class="vcell"><button type="button" class="btn tiny"${open}>분석</button></td></tr>` };
+  }).concat(miss.map((m) => ({ id: m.id, h: missRow(m, cls ? '' : `<td class="cls">${esc(clsLabel(m.cls))}</td>`, secs.length + 1) })))).join('');
+  const foot = `<p class="muted foot">※ 같은 학번이면 같은 학생으로 보고 영역 점수를 더해요. 학번을 못 읽은 학생은 같은 학급·같은 이름이면 합쳐요. ‘–’는 그 영역 결과에 없는 학생, ‘일부’는 빠진 영역이 있어 일부만 더한 합계예요. 학생을 누르면 모든 영역의 답안지와 영역별 점수·채점 근거가 한 창에 이어서 나와요. 점수를 고치려면 영역 탭에서 고쳐 주세요. 어느 영역에도 없는 번호는 빈 줄로 보여 주니 사유를 적어 두세요(모든 표에 함께 적용돼요).</p>`;
   return `<div class="stack">${title}${note}<div class="table-wrap"><table class="grid combined"><thead>${head}</thead><tbody>${rows}</tbody></table></div>${foot}</div>`;
 }
 
@@ -989,17 +1079,21 @@ function renderDetail(f) {
   const reason = f.status === 'fail' ? `<div class="notice warn">채점 실패: ${esc(f.error || '판독 불가')}</div>` : '';
   const layoutTxt = r.layout ? `${r.layout === 'set' ? `${r.per}쪽 = 1명` : LAYOUTS[r.layout]}${r.layoutAuto ? ' (자동)' : isClaude(f) ? ' (Claude)' : ' (직접 지정)'}` : '–';
   const sts = r.students;
+  const miss = missingInFiles([f.id]);
   const done = sts.filter((x) => !isBad(f, x) && !isWait(f, x)).length;
   const bad = sts.filter((x) => isBad(f, x)).length;
   const wait = sts.filter((x) => isWait(f, x)).length;
   const top = `<div class="detail-grid">
-    ${stat('학생 수', `${sts.length}명`)}
+    ${stat('학생 수', `${sts.length}명${miss.length ? ` <small class="muted">· 빈 번호 ${miss.length}</small>` : ''}`)}
     ${wait ? stat('Claude 채점 전', `${wait}명`, 'muted') : stat('채점 완료', `${done}명`, 'good')}
     ${stat('채점 불가', `${bad}명`, bad ? 'bad' : '')}
     ${stat('나눈 방식', `<span style="font-size:15px">${r.pages ? `${layoutTxt} · ${r.pages}쪽` : '–'}</span>`)}
   </div>`;
   const head = `<tr><th>학번</th><th>이름</th><th>쪽</th>${crit.map((c) => `<th class="num">${critHead(sec, c)}</th>`).join('')}<th class="num">${totalHead(sec)}</th><th class="vcell"></th></tr>`;
-  const rows = studentsOf([f.id]).map(({ st }) => `<tr class="st-click" data-open-st="${f.id}|${st.idx}">${idLinks(f, st)}<td class="pg">${esc(st.pageLabel || '–')}</td>${scoreCells(f, st, sec)}${viewBtn(f, st)}</tr>`).join('');
+  const rows = mergeById([
+    ...studentsOf([f.id]).map(({ st }) => ({ id: idOf(f, st), h: `<tr class="st-click" data-open-st="${f.id}|${st.idx}">${idLinks(f, st)}<td class="pg">${esc(st.pageLabel || '–')}</td>${scoreCells(f, st, sec)}${viewBtn(f, st)}</tr>` })),
+    ...miss.map((m) => ({ id: m.id, h: missRow(m, '<td class="pg">–</td>', crit.length + 1) })),
+  ]).join('');
   const hint = r.layoutAuto ? `<p class="muted foot">학생 나누기가 틀렸다면 <a href="#files" data-go-sec="${sec.id}">업로드 파일</a>에서 이 파일의 ‘양면/단면’ 버튼을 눌러 바꿔 주세요. 판단 근거: ${esc(r.layoutReason)}</p>` : '';
   return `<div class="stack">${title}${reason}${top}<div class="table-wrap"><table class="grid"><thead>${head}</thead><tbody>${rows}</tbody></table></div>${FOOT}${hint}</div>`;
 }
@@ -1409,13 +1503,18 @@ function exportCsv() {
     const recs = combineStudents().filter((r) => !sel.cls || r.cls === sel.cls);
     if (recs.length) {
       lines.push(['학번', '이름', '학급', ...secs.map((s) => `${secName(s)}(${fmt(rubricOf(s).max)})`), `합계(${fmt(secs.reduce((a, s) => a + (rubricOf(s).max || 0), 0))})`, '비고']);
-      for (const r of recs) {
+      const rows = recs.map((r) => {
         const { cells, sum, missing } = combinedRow(r, secs);
-        lines.push([r.id ? `="${r.id}"` : '', r.name, clsLabel(r.cls),
+        const ab = missing.length ? absentOfRec(r) : '';
+        return { id: r.id, h: [r.id ? `="${r.id}"` : '', r.name, clsLabel(r.cls),
           ...cells.map((x) => (x.c.v != null ? fmt(x.c.v) : x.c.state === 'wait' ? '채점 전' : x.c.state === 'bad' ? BAD : '')),
           sum == null ? '' : fmt(sum),
-          [missing.length ? `빠진 영역: ${missing.join(', ')}` : '', r.dup.length ? `중복: ${r.dup.join(', ')}` : ''].filter(Boolean).join(' / ')]);
+          [missing.length ? `빠진 영역: ${missing.join(', ')}` : '', ab ? `사유: ${ab}` : '', r.dup.length ? `중복: ${r.dup.join(', ')}` : ''].filter(Boolean).join(' / ')] };
+      });
+      for (const m of combinedMissing(combineStudents()).filter((x) => !sel.cls || x.cls === sel.cls)) {
+        rows.push({ id: m.id, h: [`="${m.id}"`, '', clsLabel(m.cls), ...secs.map(() => ''), '', `빈 번호${state.absences[m.key] ? ` / 사유: ${state.absences[m.key]}` : ''}`] });
       }
+      lines.push(...mergeById(rows));
     }
   }
   const secs = sel.kind === 'all' ? [] : [secById(sel.sec)];
@@ -1426,19 +1525,24 @@ function exportCsv() {
     const crit = sec.criteria;
     if (lines.length) lines.push([]);
     const rb = rubricOf(sec);
-    lines.push(['영역', '학번', '이름', '학급', '쪽', ...crit.map((c) => (rb.mode === 'deduct' ? `${c.name}(감점)` : `${c.name}(${c.points})`)), `총점(${rb.max})`, '상태', '감점 근거']);
+    lines.push(['영역', '학번', '이름', '학급', '쪽', ...crit.map((c) => (rb.mode === 'deduct' ? `${c.name}(감점)` : `${c.name}(${c.points})`)), `총점(${rb.max})`, '상태', '감점 근거', '빈 번호 사유']);
+    const rows = [];
+    for (const m of missingInFiles(ids)) rows.push({ id: m.id, h: [secName(sec), `="${m.id}"`, '', fileTitle(m.f), '', ...crit.map(() => ''), '', '빈 번호', '', state.absences[m.key] || ''] });
     for (const { f, st } of studentsOf(ids)) {
       const bad = isBad(f, st);
       const t = totalEff(f, st, sec);
       const id = idOf(f, st);
-      lines.push([
+      const w = writtenIdOf(f, st);
+      rows.push({ id, h: [
         secName(sec), id ? `="${id}"` : '', nameOf(f, st), fileTitle(f), st.pageLabel,
         ...crit.map((c) => { const v = valOf(f, st, c); return v == null ? (bad ? BAD : '') : fmt(v); }),
         t == null ? (isWait(f, st) ? '' : BAD) : fmt(t),
         hasEdit(editOf(f, st)) ? '직접 수정' : bad ? `실패: ${st.reason || f.error}` : isWait(f, st) ? 'Claude 채점 전' : st.mode === 'text' ? '성공(데모 점수)' : '성공',
-        (st.scores || []).map((x) => { const k = x.deductions?.length ? x.deductions.map((d) => d.keyword).join(', ') : x.score ? x.comment : ''; return k ? `${x.name}: ${k}` : ''; }).filter(Boolean).join(' / '),
-      ]);
+        [(st.scores || []).map((x) => { const k = x.deductions?.length ? x.deductions.map((d) => d.keyword).join(', ') : x.score ? x.comment : ''; return k ? `${x.name}: ${k}` : ''; }).filter(Boolean).join(' / '), w ? `학번 보정(적힌 값 ${w})` : ''].filter(Boolean).join(' / '),
+        '',
+      ] });
     }
+    lines.push(...mergeById(rows));
     for (const id of ids) { const f = state.files.get(id); if (!f.result) lines.push([secName(sec), '', '', fileTitle(f), '', ...crit.map(() => ''), '', '대기']); }
   }
   if (!lines.length) { toast('내려받을 결과가 없어요.'); return; }
@@ -1559,6 +1663,21 @@ function initEvents() {
     const os = e.target.closest('[data-open-st]'); // 학생(줄·학번·이름·영역 점수)을 누르면 채점 분석
     if (os) { const [fid, idx] = os.dataset.openSt.split('|'); openViewer(fid, Number(idx)); }
   });
+  // 빈 번호 사유: 적는 대로 저장, 칸을 벗어나면 표에 반영(같은 번호의 다른 표에도)
+  const rb = $('#result-body');
+  rb.addEventListener('input', (e) => { const t = e.target.closest('.absent-in'); if (t) setAbsent(t.dataset.absent, t.value); });
+  rb.addEventListener('focusout', (e) => {
+    const t = e.target.closest('.absent-in');
+    if (!t) return;
+    const changed = setAbsent(t.dataset.absent, t.value);
+    setTimeout(() => { if (changed || absentDirty) { absentDirty = false; invalidate('results'); } }, 0);
+  });
+  rb.addEventListener('keydown', (e) => {
+    const t = e.target.closest('.absent-in');
+    if (!t) return;
+    if (e.key === 'Enter') { e.preventDefault(); t.blur(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); t.value = state.absences[t.dataset.absent] || ''; t.blur(); }
+  });
   $('#export-csv').addEventListener('click', exportCsv);
   $('#view-answers').addEventListener('click', () => (validResult().kind === 'all' ? openCombo(null) : openViewer()));
   window.addEventListener('resize', () => { if (menuFor) placeMenu(); });
@@ -1571,7 +1690,7 @@ function initEvents() {
 // ※ 설정 항목을 추가·변경하면 SETTINGS_FILE_VERSION을 올리고 toSettingsFile()/fromSettingsFile()을 함께 고칠 것.
 //   예전 버전 파일도 계속 불러올 수 있어야 함(없는 항목은 기본값).
 export const SETTINGS_FILE_FORMAT = 'debate-pdf-grader-settings';
-export const SETTINGS_FILE_VERSION = 2;
+export const SETTINGS_FILE_VERSION = 3;
 function toSettingsFile() {
   flushPendingInputs();
   return {
@@ -1585,10 +1704,12 @@ function toSettingsFile() {
       if (typeof draft === 'string' && draft !== s.criteriaText) out.criteriaDraft = draft; // 저장 안 한 작성 중 내용
       return out;
     }),
+    absences: { ...state.absences }, // v3: 결과표 빈 번호 사유 {'학년-반-번호': '전학'}
   };
 }
 // 어떤 버전의 파일이든 현재 형식 {idDigits, sections:[{name, criteriaText, criteriaDraft, layoutDefault, notes, keywords}]}로 바꾼다
 // v1 파일에는 keywords(파일 이름 키워드)가 없으므로 빈 값
+// v3: absences(빈 번호 사유). v1·v2 파일에는 없으므로 null → 불러와도 지금 적어 둔 사유를 그대로 둔다
 function fromSettingsFile(obj) {
   if (!obj || typeof obj !== 'object') throw new Error('설정 파일 형식이 아니에요.');
   const str = (v) => (typeof v === 'string' ? v : '');
@@ -1609,7 +1730,7 @@ function fromSettingsFile(obj) {
     sections = [sec({ ...obj, name: '평가 1' }, 0)]; // 영역 탭이 생기기 전 형식
   } else throw new Error('설정 파일에서 평가 영역을 찾지 못했어요.');
   if (!sections.length) throw new Error('설정 파일에 평가 영역이 없어요.');
-  return { idDigits: Number(obj.idDigits) === 4 ? 4 : 5, sections };
+  return { idDigits: Number(obj.idDigits) === 4 ? 4 : 5, sections, absences: obj.absences && typeof obj.absences === 'object' ? cleanAbsences(obj.absences) : null };
 }
 function exportSettings() {
   const data = JSON.stringify(toSettingsFile(), null, 2);
@@ -1631,7 +1752,7 @@ async function readSettingsFile(file) {
     pendingImport = fromSettingsFile(obj);
     const names = pendingImport.sections.map((x) => `‘${esc(x.name)}’`).join(', ');
     const lost = state.sections.filter((s) => !pendingImport.sections.some((x) => x.name === s.name.trim()) && filesOf(s.id).length);
-    box.innerHTML = `<span class="grow"><b>${esc(file.name)}</b> · 학번 ${pendingImport.idDigits}자리 · 평가 영역 ${pendingImport.sections.length}개 (${names})<br><span class="muted">지금 설정을 이 파일 내용으로 바꿔요. 이름이 같은 영역은 올린 파일이 그대로 남아요.${lost.length ? ` 파일에 없는 영역(${lost.map((s) => esc(secName(s))).join(', ')})과 그 영역에 올린 파일은 사라져요.` : ''}</span></span>
+    box.innerHTML = `<span class="grow"><b>${esc(file.name)}</b> · 학번 ${pendingImport.idDigits}자리 · 평가 영역 ${pendingImport.sections.length}개 (${names})${pendingImport.absences ? ` · 빈 번호 사유 ${Object.keys(pendingImport.absences).length}개` : ''}<br><span class="muted">지금 설정을 이 파일 내용으로 바꿔요. 이름이 같은 영역은 올린 파일이 그대로 남아요.${lost.length ? ` 파일에 없는 영역(${lost.map((s) => esc(secName(s))).join(', ')})과 그 영역에 올린 파일은 사라져요.` : ''}</span></span>
       <button type="button" class="btn small primary" data-import="apply">불러오기</button><button type="button" class="btn small ghost" data-import="cancel">취소</button>`;
     box.hidden = false;
   } catch (e) {
@@ -1662,6 +1783,7 @@ function applyImport() {
   }
   state.idDigits = imp.idDigits;
   state.sections = next;
+  if (imp.absences) state.absences = imp.absences;
   state.activeSec = next[0].id;
   if (state.result.sec && !used.has(state.result.sec)) state.result = { kind: 'all' };
   document.querySelectorAll('input[name="idDigits"]').forEach((r) => { r.checked = Number(r.value) === state.idDigits; });
@@ -1705,7 +1827,7 @@ async function buildRequest(requestId) {
     format: bridge.REQUEST_FORMAT, version: bridge.REQUEST_VERSION, requestId, createdAt: new Date().toISOString(),
     instructions: 'GRADING.md 의 절차대로 채점하고, 같은 폴더에 result.json 을 쓰세요.',
     idDigits: state.idDigits,
-    idRule: `학번은 ${state.idDigits}자리 = 학년 1자리 + 반 ${state.idDigits - 3}자리 + 번호 2자리 (예: ${state.idDigits === 5 ? '20301 = 2학년 03반 01번' : '2301 = 2학년 3반 01번'})`,
+    idRule: `학번은 ${state.idDigits}자리 = 학년 1자리 + 반 ${state.idDigits - 3}자리 + 번호 2자리 (예: ${state.idDigits === 5 ? '20301 = 2학년 03반 01번' : '2301 = 2학년 3반 01번'}). 학생이 ${state.idDigits === 4 ? '5자리(20301)' : '4자리(2301)'}로 썼으면 학년·반·번호를 추측해 ${state.idDigits}자리(${state.idDigits === 4 ? '2301' : '20301'})로 바꿔 studentId에 적고, 원래 쓴 값은 studentIdWritten에. 파일 하나 = 학급 하나이므로 다른 학생들의 학년·반을 참고해 추측한다.`,
     sections: secs.map((s) => {
       const rb = rubricOf(s);
       return {
@@ -1809,7 +1931,7 @@ function importResult(obj, sourceName = '') {
       const pick = (c, k) => s.scores.find((x) => x.name === c.name) || s.scores.find((x) => norm(x.name) === norm(c.name)) || (s.scores.length === crit.length ? s.scores[k] : null);
       const scores = crit.map((c, k) => { const x = pick(c, k); return { name: c.name, points: c.points, score: x?.score ?? null, comment: x?.comment || '', deductions: x?.deductions || [], answer: x?.answer || '' }; });
       const pages = s.pages;
-      const base = { idx: i + 1, blank: s.status === 'blank', pages, pageLabel: pages.length ? (pages.length === 1 ? `${pages[0]}쪽` : `${pages[0]}~${pages[pages.length - 1]}쪽`) : '', studentId: s.studentId, name: s.name, mode: 'claude', textPreview: s.comment, comment: s.comment, answer: s.answer };
+      const base = { idx: i + 1, blank: s.status === 'blank', pages, pageLabel: pages.length ? (pages.length === 1 ? `${pages[0]}쪽` : `${pages[0]}~${pages[pages.length - 1]}쪽`) : '', studentId: s.studentId, idWritten: s.studentIdWritten || '', name: s.name, mode: 'claude', textPreview: s.comment, comment: s.comment, answer: s.answer };
       if (s.status === 'unreadable') return { ...base, status: 'fail', reason: s.comment || '글씨를 판독할 수 없어요 (Claude)', scores, total: null };
       let total;
       if (s.status === 'blank') total = rb.blank ?? rb.floor ?? s.total ?? 0; // 백지: 기준의 백지 점수 → 최저점 → Claude가 적은 총점
