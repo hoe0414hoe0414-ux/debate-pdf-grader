@@ -20,6 +20,8 @@
 | 2 | v1 + `sections[].keywords`(파일 이름 키워드, 쉼표 구분 문자열 — 업로드 PDF를 영역에 자동 분류. 예: `1차시, 입론`). v1 파일은 빈 값. |
 | 3 | v2 + `absences`(결과표 빈 번호 사유 `{"학년-반-번호": "전학"}`, 예: `"2-3-5"`). v1·v2 파일엔 없음 → 불러올 때 지금 사유를 그대로 둠. 브라우저에서는 `dpg.settings.v2`의 `absences`에 저장. |
 
+자동 백업: `persist()`마다(1.5초 뒤) 연결한 채점 폴더에 `채점요청/설정백업.json`(= `toSettingsFile()` 그대로, 빈 설정이면 쓰지 않음). 설정이 비어 있을 때 폴더가 연결되면 `restoreFromFolder()`가 설정백업.json·request.json 중 최신 것으로 되살리고, 결과(result.json)와 PDF(요청 폴더 pdf/)도 다시 붙인다. `fromSettingsFile()`은 request.json도 받는다. 설정 양식을 바꾸면 백업도 같은 양식이므로 따로 고칠 것 없음.
+
 참고: 결과표 항목·채점 방식(배점식/감점식, 만점, 최저점, 백지 점수)은 `criteriaText`에서 매번 다시 해석하므로 설정 파일에 따로 저장하지 않는다. 올린 PDF·채점 결과·직접 고친 점수는 브라우저 IndexedDB `dpg-data`(meta/blob)에 자동 저장되며 설정 파일에 들어가지 않는다(GitHub에도 저장 안 함).
 
 ## Claude 채점 요청/결과 양식 (반드시 함께 수정)
