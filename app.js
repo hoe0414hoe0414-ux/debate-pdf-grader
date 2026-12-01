@@ -96,7 +96,11 @@ const activeSection = () => secById(state.activeSec) || state.sections[0];
 const secName = (s) => (s?.name || '').trim() || '이름 없는 영역';
 const filesOf = (secId) => state.order.filter((id) => state.files.get(id).sec === secId);
 
+// 설정이 바뀔 때마다 연결한 채점 폴더에도 백업(채점요청/설정백업.json). 브라우저 데이터가 지워져도 폴더를 다시 연결하면 되살아남
+let backupTimer = 0;
 function persist() {
+  clearTimeout(backupTimer);
+  backupTimer = setTimeout(() => backupToFolder(), 1500);
   return store.set(KEY, {
     idDigits: state.idDigits,
     activeSec: state.activeSec,
@@ -1691,8 +1695,8 @@ function initEvents() {
 //   예전 버전 파일도 계속 불러올 수 있어야 함(없는 항목은 기본값).
 export const SETTINGS_FILE_FORMAT = 'debate-pdf-grader-settings';
 export const SETTINGS_FILE_VERSION = 3;
-function toSettingsFile() {
-  flushPendingInputs();
+function toSettingsFile(flush = true) {
+  if (flush) flushPendingInputs();
   return {
     format: SETTINGS_FILE_FORMAT,
     version: SETTINGS_FILE_VERSION,
@@ -1723,8 +1727,9 @@ function fromSettingsFile(obj) {
   });
   let sections;
   if (Array.isArray(obj.sections)) {
-    if (obj.format && obj.format !== SETTINGS_FILE_FORMAT) throw new Error('이 프로그램의 설정 파일이 아니에요.');
-    if (Number(obj.version) > SETTINGS_FILE_VERSION) throw new Error('더 새 버전 프로그램에서 만든 파일이에요. 페이지를 새로고침(Ctrl+Shift+R)한 뒤 다시 불러와 주세요.');
+    const isReq = obj.format === bridge.REQUEST_FORMAT; // 채점 요청 파일(request.json)에도 영역 이름·기준·참고 사항이 그대로 들어 있어 설정을 되살릴 수 있다
+    if (obj.format && obj.format !== SETTINGS_FILE_FORMAT && !isReq) throw new Error('이 프로그램의 설정 파일이 아니에요.');
+    if (!isReq && Number(obj.version) > SETTINGS_FILE_VERSION) throw new Error('더 새 버전 프로그램에서 만든 파일이에요. 페이지를 새로고침(Ctrl+Shift+R)한 뒤 다시 불러와 주세요.');
     sections = obj.sections.slice(0, MAX_SECTIONS).map(sec);
   } else if ('criteriaText' in obj || 'criteria' in obj) {
     sections = [sec({ ...obj, name: '평가 1' }, 0)]; // 영역 탭이 생기기 전 형식
@@ -1987,6 +1992,72 @@ async function importResultFiles(list) {
   renderClaude();
 }
 
+// ── 설정 백업·되살리기 (채점 폴더) ─────────────────────────────────────────
+const BACKUP_NAME = '설정백업.json';
+const settingsEmpty = () => state.sections.every((x) => !x.criteriaText.trim() && !(store.get(draftKey(x.id)) || '').trim());
+async function backupToFolder() {
+  try {
+    if (!cc.dir || cc.perm !== 'granted' || settingsEmpty()) return; // 빈 설정으로 좋은 백업을 덮지 않는다
+    await bridge.writeFile(cc.dir, `${bridge.REQUESTS_DIR}/${BACKUP_NAME}`, JSON.stringify(toSettingsFile(false), null, 2));
+  } catch (e) { console.warn('설정 백업 실패', e); }
+}
+// 폴더에서 가장 최근 설정: 설정백업.json 또는 채점 요청(request.json) 중 더 최근 것
+async function newestFolderSettings() {
+  let root;
+  try { root = await cc.dir.getDirectoryHandle(bridge.REQUESTS_DIR); } catch { return null; }
+  let best = null;
+  const consider = async (fh, from) => {
+    try {
+      const file = await fh.getFile();
+      if (best && best.at >= file.lastModified) return;
+      const obj = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+      const imp = fromSettingsFile(obj);
+      if (imp.sections.some((x) => x.criteriaText.trim())) best = { imp, at: file.lastModified, from };
+    } catch { /* 읽을 수 없는 파일은 건너뜀 */ }
+  };
+  for await (const [name, h] of root.entries()) {
+    if (h.kind === 'file' && name === BACKUP_NAME) await consider(h, '설정 백업');
+    else if (h.kind === 'directory') { try { await consider(await h.getFileHandle('request.json'), `채점 요청 ${name}`); } catch { /* 없음 */ } }
+  }
+  return best;
+}
+// 설정이 비어 있으면(브라우저 데이터가 지워진 경우) 폴더에서 자동으로 되살린다
+let restoreTried = false;
+async function restoreFromFolder(force = false) {
+  if (!cc.dir || cc.perm !== 'granted') return false;
+  if (!force && (restoreTried || !settingsEmpty())) return false;
+  restoreTried = true;
+  const b = await newestFolderSettings();
+  if (!b) { if (force) toast('채점 폴더에서 되살릴 설정을 찾지 못했어요.'); return false; }
+  const keepAbs = { ...state.absences };
+  pendingImport = b.imp;
+  applyImport();
+  if (!b.imp.absences) state.absences = keepAbs;
+  toast(`채점 폴더의 ${b.from}(${new Date(b.at).toLocaleString('ko-KR')})에서 설정을 되살렸어요. (평가 영역 ${b.imp.sections.length}개)`);
+  return true;
+}
+// 결과만 있고 PDF가 없는 학급은 채점 폴더의 요청 PDF(채점요청/<요청>/pdf/…)를 찾아 붙인다
+const pdfTried = new Set();
+async function attachPdfsFromFolder() {
+  const need = [...state.files.values()].filter((f) => !f.file && !pdfTried.has(f.id));
+  if (!need.length || !cc.dir || cc.perm !== 'granted') return;
+  need.forEach((f) => pdfTried.add(f.id));
+  const found = new Map(); // 파일 이름 → 가장 최근 File
+  const walk = async (d, depth) => {
+    for await (const [name, h] of d.entries()) {
+      if (h.kind === 'directory' && depth < 3) await walk(h, depth + 1);
+      else if (h.kind === 'file' && /\.pdf$/i.test(name)) { const file = await h.getFile(); const k = name.normalize('NFC'); if (!found.has(k) || found.get(k).lastModified < file.lastModified) found.set(k, file); }
+    }
+  };
+  try { await walk(await cc.dir.getDirectoryHandle(bridge.REQUESTS_DIR), 0); } catch { return; }
+  let n = 0;
+  for (const f of need) {
+    const file = found.get(f.name.normalize('NFC'));
+    if (file && !f.file) { f.file = file; f.size = file.size; n++; }
+  }
+  if (n) { invalidate('files', 'results', 'badges'); toast(`채점 폴더에서 PDF ${n}개를 찾아 답안지를 다시 붙였어요.`); }
+}
+
 // 연결한 폴더에 채점 도우미(더블클릭 한 번으로 켜는 파일)를 넣어 둔다
 async function installHelper() {
   try {
@@ -2008,7 +2079,7 @@ async function connectFolder() {
     const h = await window.showDirectoryPicker({ id: 'dpg-grading', mode: 'readwrite' });
     cc.dir = h; cc.perm = await bridge.dirPermission(h, true);
     await bridge.saveDirHandle(h);
-    if (cc.perm === 'granted') { await installHelper(); appBeat(); }
+    if (cc.perm === 'granted') { await installHelper(); appBeat(); restoreTried = false; await restoreFromFolder(); backupToFolder(); }
     toast(`‘${h.name}’ 폴더에 연결했어요.`);
   } catch (e) { if (e?.name !== 'AbortError') toast('폴더를 연결하지 못했어요.'); }
   renderClaude(); pollFolder();
@@ -2016,6 +2087,7 @@ async function connectFolder() {
 async function pollFolder() {
   clearTimeout(cc.timer);
   if (!cc.dir || cc.perm !== 'granted') return;
+  try { await restoreFromFolder(); } catch (e) { console.warn('설정 되살리기 실패', e); }
   try {
     // 도우미가 살아 있는지 (도우미가 몇 초마다 helper.json 을 고침)
     try {
@@ -2033,10 +2105,11 @@ async function pollFolder() {
     // 도우미가 건너뛴 예전 요청(같은 PDF를 여러 번 보낸 경우)은 목록에서 뺀다
     const skipped = cc.pending.filter((p) => cc.progress[p.id]?.state === 'skipped').map((p) => p.id);
     if (skipped.length) { cc.pending = cc.pending.filter((p) => !skipped.includes(p.id)); saveBridge(); }
-    for (const r of await bridge.findResults(cc.dir)) {
+    const firstRun = !Object.keys(cc.imported).length; // 처음(또는 브라우저 데이터가 지워진 뒤)에는 오래된 결과도 모두 불러온다
+    for (const r of (await bridge.findResults(cc.dir)).sort((a, b) => a.file.lastModified - b.file.lastModified)) { // 오래된 결과부터 → 최신 결과가 남음
       const key = `${r.requestId}/${r.name}`;
       if (cc.imported[key] >= r.file.lastModified) continue;
-      if (!cc.pending.some((p) => p.id === r.requestId) && cc.imported[key] == null && Object.keys(cc.imported).length && Date.now() - r.file.lastModified > 7 * 864e5) continue; // 오래된 남의 결과는 건너뜀
+      if (!cc.pending.some((p) => p.id === r.requestId) && cc.imported[key] == null && !firstRun && Date.now() - r.file.lastModified > 7 * 864e5) continue; // 오래된 남의 결과는 건너뜀
       cc.imported[key] = r.file.lastModified;
       saveBridge();
       try { importResult(JSON.parse((await r.file.text()).replace(/^﻿/, '')), r.name); }
@@ -2045,6 +2118,7 @@ async function pollFolder() {
     // 도우미가 끝냈다고 한 요청은 결과를 모두 읽은 뒤 목록에서 뺀다
     const fin = cc.pending.filter((p) => !p.zip && cc.progress[p.id]?.state === 'done').map((p) => p.id);
     if (fin.length) { cc.pending = cc.pending.filter((p) => !fin.includes(p.id)); saveBridge(); }
+    await attachPdfsFromFolder();
   } catch (e) { console.warn(e); }
   renderClaude();
   if (!document.hidden) cc.timer = setTimeout(pollFolder, cc.pending.length ? 3000 : 10000);
@@ -2161,7 +2235,7 @@ function initClaude() {
   bridge.loadDirHandle().then(async (h) => {
     if (!h) return renderClaude();
     cc.dir = h; cc.perm = await bridge.dirPermission(h, false);
-    if (cc.perm === 'granted') { installHelper(); appBeat(); } // 도우미 파일을 늘 최신으로 (켜져 있는 도우미는 다음 PC 시작 때 새 버전)
+    if (cc.perm === 'granted') { installHelper(); appBeat(); setTimeout(backupToFolder, 3000); } // 도우미 파일을 늘 최신으로 (켜져 있는 도우미는 다음 PC 시작 때 새 버전)
     renderClaude(); pollFolder();
   });
   renderClaude();
