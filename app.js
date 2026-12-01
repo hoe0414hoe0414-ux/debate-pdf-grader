@@ -1825,8 +1825,22 @@ const cc = {
 };
 const saveBridge = () => store.set(BRIDGE_KEY, { pending: cc.pending, imported: cc.imported });
 
-async function buildRequest(requestId) {
-  const files = state.order.map((id) => state.files.get(id)).filter((f) => f.file && secById(f.sec)?.criteria.length);
+// ── 보낼 학급 고르기: Claude가 이미 채점한 학급은 다시 보내지 않는다 (토큰 절약, 직접 고친 점수 보호) ──
+const sendable = (f) => !!(f.file && secById(f.sec)?.criteria.length);
+function busyFileIds() {
+  // 도우미가 지금 채점하고 있는 요청에 든 학급 → 새 요청에 또 넣지 않는다
+  const s = new Set();
+  const helperOn = cc.helperAt && Date.now() - cc.helperAt < 30000;
+  if (!helperOn || !cc.helperBusy) return s;
+  for (const p of cc.pending) if (p.id === cc.helperBusy.id) for (const id of p.left || []) s.add(id);
+  return s;
+}
+function filesToSend(all = false) {
+  const busy = busyFileIds();
+  return state.order.map((id) => state.files.get(id)).filter((f) => sendable(f) && !busy.has(f.id) && (all || !isClaude(f)));
+}
+
+async function buildRequest(requestId, files) {
   const secs = state.sections.filter((s) => files.some((f) => f.sec === s.id));
   const manifest = {
     format: bridge.REQUEST_FORMAT, version: bridge.REQUEST_VERSION, requestId, createdAt: new Date().toISOString(),
@@ -1870,11 +1884,17 @@ async function guideText() {
   return '# 채점 지침\n저장소의 GRADING.md 를 참고하세요.';
 }
 
-async function startClaudeGrading() {
+async function startClaudeGrading(all = false) {
   if (cc.busy) return;
+  const list = filesToSend(all);
+  if (!list.length) {
+    toast(!state.files.size ? '먼저 PDF를 올려 주세요.' : [...state.files.values()].some(sendable) ? '모든 학급이 이미 Claude로 채점됐어요. 다시 하려면 ‘채점된 학급도 다시’를 눌러 주세요.' : '채점 기준을 저장한 영역의 PDF가 없어요.');
+    return;
+  }
+  const again = list.filter(isClaude).length;
+  if (again && !confirm(`이미 채점된 학급 ${again}개도 다시 채점해요.\n그 학급에서 직접 고친 점수는 새 결과로 바뀌고, 토큰도 그만큼 더 써요. 계속할까요?`)) return;
   const requestId = bridge.newRequestId();
-  const { manifest, entries, count } = await buildRequest(requestId);
-  if (!count) { toast(state.files.size ? '채점 기준을 저장한 영역의 PDF가 없어요.' : '먼저 PDF를 올려 주세요.'); return; }
+  const { manifest, entries, count } = await buildRequest(requestId, list);
   cc.busy = true; renderClaude();
   try {
     const guide = await guideText();
@@ -1885,7 +1905,7 @@ async function startClaudeGrading() {
       for (const e of entries) await bridge.writeFile(cc.dir, `${base}/${e.name}`, e.file);
       await bridge.writeFile(cc.dir, `${base}/GRADING.md`, guide);
       await bridge.writeFile(cc.dir, `${base}/request.json`, json); // 마지막에 써야 도우미가 반쯤 쓴 요청을 집지 않음
-      cc.pending.push({ id: requestId, at: Date.now(), files: count });
+      cc.pending.push({ id: requestId, at: Date.now(), files: count, left: manifest.files.map((x) => x.fileId) });
       saveBridge();
       toast(`채점 요청을 보냈어요. (PDF ${count}개)`);
       pollFolder();
@@ -1898,7 +1918,7 @@ async function startClaudeGrading() {
       a.download = `채점요청_${requestId}.zip`;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-      cc.pending.push({ id: requestId, at: Date.now(), files: count, zip: true });
+      cc.pending.push({ id: requestId, at: Date.now(), files: count, zip: true, left: manifest.files.map((x) => x.fileId) });
       saveBridge();
       toast('채점 요청 파일(zip)을 내려받았어요. Claude에게 전달한 뒤 결과 파일을 불러와 주세요.');
     }
@@ -1914,7 +1934,9 @@ function importResult(obj, sourceName = '') {
   const res = bridge.normalizeResult(obj);
   const reqMap = cc.requests.get(res.requestId);
   let filesDone = 0, students = 0, unknownSec = 0;
+  const doneIds = new Set();
   for (const rf of res.files) {
+    doneIds.add(rf.fileId);
     // 영역 찾기: 이번 요청의 영역 id → 영역 이름 → 지금 보고 있는 영역
     let sec = (rf.sectionId && secById(rf.sectionId)) || state.sections.find((s) => norm(secName(s)) === norm(rf.section));
     const fromReq = reqMap?.get(rf.fileId);
@@ -1950,11 +1972,14 @@ function importResult(obj, sourceName = '') {
     f.error = ok ? '' : (sts[0]?.reason || '채점 결과가 없어요');
     f.sig = fileSig(f);
     f.edits = null;
+    doneIds.add(f.id);
     filesDone++; students += sts.length;
   }
   sortFiles();
   invalidate('files', 'results', 'badges', 'sectabs');
-  cc.pending = cc.pending.filter((p) => p.id !== res.requestId);
+  // 학급마다 따로 오는 결과(result.<fileId>.json)도 있으므로, 그 요청의 학급이 모두 돌아왔을 때만 목록에서 뺀다
+  for (const p of cc.pending) if (p.id === res.requestId && p.left) p.left = p.left.filter((id) => !doneIds.has(id));
+  cc.pending = cc.pending.filter((p) => p.id !== res.requestId || (p.left && p.left.length));
   saveBridge();
   toast(`Claude 채점 결과를 불러왔어요. (학급 ${filesDone}개 · 학생 ${students}명)${unknownSec ? ` · 영역을 못 찾은 ${unknownSec}개는 ‘${secName(activeSection())}’에 넣었어요` : ''}`);
   return res;
@@ -2090,6 +2115,9 @@ async function pollFolder() {
       try { importResult(JSON.parse((await r.file.text()).replace(/^﻿/, '')), r.name); }
       catch (e) { toast(`결과 파일 오류(${r.requestId}): ${e.message}`); }
     }
+    // 도우미가 끝냈다고 한 요청은 결과를 모두 읽은 뒤 목록에서 뺀다
+    const fin = cc.pending.filter((p) => !p.zip && cc.progress[p.id]?.state === 'done').map((p) => p.id);
+    if (fin.length) { cc.pending = cc.pending.filter((p) => !fin.includes(p.id)); saveBridge(); }
     await attachPdfsFromFolder();
   } catch (e) { console.warn(e); }
   renderClaude();
@@ -2110,10 +2138,14 @@ function renderClaude() {
   const cb = $('#cc-connect');
   cb.hidden = !sup;
   cb.textContent = connected ? '폴더 바꾸기' : cc.dir ? '폴더 다시 허용' : '채점 폴더 연결';
-  const n = [...state.files.values()].filter((f) => f.file && secById(f.sec)?.criteria.length).length;
+  const n = filesToSend().length;
+  const graded = [...state.files.values()].filter((f) => sendable(f) && isClaude(f)).length;
   const sb = $('#cc-send');
   sb.disabled = cc.busy || !n;
-  sb.textContent = cc.busy ? '요청 만드는 중…' : connected ? `Claude 채점 시작 (PDF ${n}개)` : `채점 요청 파일 받기 (PDF ${n}개)`;
+  sb.textContent = cc.busy ? '요청 만드는 중…' : !n && graded ? `모두 채점됨 (학급 ${graded}개)` : connected ? `Claude 채점 시작 (새 PDF ${n}개)` : `채점 요청 파일 받기 (새 PDF ${n}개)`;
+  sb.title = graded ? `이미 Claude로 채점된 학급 ${graded}개는 다시 보내지 않아요 (토큰 절약).` : '';
+  const ab = $('#cc-resend');
+  if (ab) { ab.hidden = !graded; ab.disabled = cc.busy; ab.textContent = `채점된 학급도 다시 (전체 ${filesToSend(true).length}개)`; }
   const helperOn = connected && cc.helperAt && Date.now() - cc.helperAt < 30000;
   const lines = [];
   if (connected) {
@@ -2191,7 +2223,8 @@ function initClaude() {
   window.addEventListener('pagehide', () => { appBeat(true); });
   window.addEventListener('pageshow', (e) => { if (e.persisted) appBeat(); });
   $('#cc-connect').addEventListener('click', connectFolder);
-  $('#cc-send').addEventListener('click', startClaudeGrading);
+  $('#cc-send').addEventListener('click', () => startClaudeGrading(false));
+  $('#cc-resend')?.addEventListener('click', () => startClaudeGrading(true));
   const rf = $('#result-file');
   const pickResults = () => rf.click();
   $('#cc-import').addEventListener('click', pickResults);
