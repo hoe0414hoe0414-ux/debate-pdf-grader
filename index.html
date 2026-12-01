@@ -10,8 +10,8 @@
 <link rel="icon" href="assets/icon-192.png?v=2" type="image/png" sizes="192x192">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png?v=2">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="styles.css?v=19">
-<script type="module" src="app.js?v=19"></script>
+<link rel="stylesheet" href="styles.css?v=20">
+<script type="module" src="app.js?v=20"></script>
 </head>
 <body>
 <div class="layout">
@@ -129,6 +129,7 @@
             <div class="cc-row"><div id="cc-folder" class="cc-folder"></div><button class="btn small" id="cc-connect" type="button">채점 폴더 연결</button></div>
             <div class="actions">
               <button class="btn primary" id="cc-send" type="button">Claude 채점 시작</button>
+              <button class="btn ghost" id="cc-resend" type="button" hidden title="이미 채점된 학급까지 모두 다시 보내요 (기준을 바꿨을 때 등). 토큰을 더 써요.">채점된 학급도 다시</button>
               <button class="btn" id="cc-import" type="button">결과 파일 불러오기</button>
               <button class="btn ghost" id="cc-shortcut" type="button" title="바탕화면 ‘토론 PDF 채점기’ 아이콘을 만들거나 고치는 파일을 내려받아요">바탕화면 아이콘 만들기</button>
             </div>
