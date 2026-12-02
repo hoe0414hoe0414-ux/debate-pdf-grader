@@ -106,7 +106,7 @@ while ($true) {
               $part = "result.$id.part$k.json"
               if (Test-Path "$d\$part") { continue } # 다시 켜졌을 때 끝낸 묶음은 건너뜀
               Write-Json "$d\status.json" @{ state = 'grading'; done = ($i - 1); total = $files.Count; message = ('지금: ' + [string]$f.name + " ($($a)~$($b)쪽)") }
-              $prompt = "이 폴더의 GRADING.md 지침을 따라 채점하세요. request.json 대신 req.$id.json(이 학급 기준만 있음)을 읽고, PDF는 열지 말고 _pages_$id 폴더의 p$('{0:D2}' -f [int]$a).jpg 부터 p$('{0:D2}' -f [int]$b).jpg 까지 쪽 이미지만 보세요. 이 쪽들의 학생만 채점해 같은 양식으로 $part 에 쓰세요(학생 pages는 PDF 전체 기준 쪽 번호). status.json 은 쓰지 말고, 이 폴더 밖의 파일은 건드리지 마세요."
+              $prompt = "이 폴더의 GRADING.md 지침을 따라 채점하세요. request.json 대신 req.$id.json(이 학급 기준만 있음)을 읽고, PDF는 열지 말고 _pages_$id 폴더의 쪽 이미지 $(([int]$a..[int]$b | ForEach-Object { 'p{0:D2}.jpg' -f $_ }) -join ', ') 를 빠짐없이 하나씩 Read 로 보세요(폴더 목록을 찾아보지 말고 이 이름 그대로). 이 쪽들의 학생만 채점해 같은 양식으로 $part 에 쓰세요(학생 pages는 PDF 전체 기준 쪽 번호). status.json 은 쓰지 말고, 이 폴더 밖의 파일은 건드리지 마세요."
               Invoke-Grade $d $prompt "claude.$id.part$k"
             }
             if (@(Get-ChildItem -LiteralPath $d -Filter "result.$id.part*.json").Count -eq $chunks.Count) { & python -I $py merge $d $id 2>> "$d\claude.$id.err.log" | Out-Null }
