@@ -87,10 +87,33 @@ while ($true) {
           $i++
           $id = [string]$f.fileId
           $out = "result.$id.json"
+          # 도우미를 새 버전으로 다시 켰을 때, 예전 도우미가 띄운 Claude가 이 학급을 아직 채점 중이면 끝날 때까지 기다린다(같은 학급 중복 채점 방지)
+          while (@(Get-CimInstance Win32_Process -Filter "Name='claude.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*fileId 가 $id 인*" }).Count) {
+            Write-Json (Join-Path $req 'helper.json') @{ at = (Get-Date).ToString('o'); claude = $true; claudePath = $claude; busy = $reqName }
+            Start-Sleep -Seconds 5
+          }
           if (Test-Path "$d\$out") { continue } # 도우미가 중간에 꺼졌다 켜져도 끝낸 학급은 다시 하지 않음
           Write-Json "$d\status.json" @{ state = 'grading'; done = ($i - 1); total = $files.Count; message = ('지금: ' + [string]$f.name) }
-          $prompt = "이 폴더의 GRADING.md 지침을 따라 request.json 의 files 중 fileId 가 $id 인 PDF 하나만 채점하고 결과를 $out 에 쓰세요. 다른 PDF는 열지 말고, status.json 은 쓰지 마세요. 이 폴더 밖의 파일은 건드리지 마세요."
-          Invoke-Grade $d $prompt "claude.$id"
+          # 토큰 절약: 쪽 이미지를 미리 만들고 10쪽 안팎씩 Claude를 따로 띄운다(앞 묶음 이미지가 대화에 쌓이지 않음). 준비가 안 되면 예전 방식.
+          $py = Join-Path $PSScriptRoot 'chunk-grade.py'
+          $chunks = @()
+          if (Test-Path $py) { $env:PYTHONIOENCODING = 'utf-8'; $chunks = @(& python -I $py prep $d $id 2>> "$d\claude.$id.err.log" | Where-Object { $_ -match '^\d+-\d+$' }) }
+          if ($chunks.Count -gt 0) {
+            $k = 0
+            foreach ($c in $chunks) {
+              $k++
+              $a, $b = $c -split '-'
+              $part = "result.$id.part$k.json"
+              if (Test-Path "$d\$part") { continue } # 다시 켜졌을 때 끝낸 묶음은 건너뜀
+              Write-Json "$d\status.json" @{ state = 'grading'; done = ($i - 1); total = $files.Count; message = ('지금: ' + [string]$f.name + " ($($a)~$($b)쪽)") }
+              $prompt = "이 폴더의 GRADING.md 지침을 따라 채점하세요. request.json 대신 req.$id.json(이 학급 기준만 있음)을 읽고, PDF는 열지 말고 _pages_$id 폴더의 p$('{0:D2}' -f [int]$a).jpg 부터 p$('{0:D2}' -f [int]$b).jpg 까지 쪽 이미지만 보세요. 이 쪽들의 학생만 채점해 같은 양식으로 $part 에 쓰세요(학생 pages는 PDF 전체 기준 쪽 번호). status.json 은 쓰지 말고, 이 폴더 밖의 파일은 건드리지 마세요."
+              Invoke-Grade $d $prompt "claude.$id.part$k"
+            }
+            if (@(Get-ChildItem -LiteralPath $d -Filter "result.$id.part*.json").Count -eq $chunks.Count) { & python -I $py merge $d $id 2>> "$d\claude.$id.err.log" | Out-Null }
+          } else {
+            $prompt = "이 폴더의 GRADING.md 지침을 따라 request.json 의 files 중 fileId 가 $id 인 PDF 하나만 채점하고 결과를 $out 에 쓰세요. 다른 PDF는 열지 말고, status.json 은 쓰지 마세요. 이 폴더 밖의 파일은 건드리지 마세요."
+            Invoke-Grade $d $prompt "claude.$id"
+          }
           if (Test-Path "$d\$out") { Write-Host "  → $($f.name) 완료" -ForegroundColor Green } else { $failed += [string]$f.name; Write-Host "  → $($f.name) 실패" -ForegroundColor Red }
         }
         $ok = $failed.Count -eq 0

@@ -2063,6 +2063,7 @@ async function installHelper() {
   try {
     const get = async (u) => { const r = await fetch(u, { cache: 'no-cache' }); if (!r.ok) throw new Error(u); return new Uint8Array(await r.arrayBuffer()); };
     await bridge.writeFile(cc.dir, 'helper/grading-helper.ps1', await get('./helper/grading-helper.ps1'));
+    await bridge.writeFile(cc.dir, 'helper/chunk-grade.py', await get('./helper/chunk-grade.py'));
     await bridge.writeFile(cc.dir, 'helper/install-launcher.ps1', await get('./helper/install-launcher.ps1'));
     await bridge.writeFile(cc.dir, '채점 도우미 켜기.bat', await get('./helper/start-helper.bat'));
     await bridge.writeFile(cc.dir, '채점 도우미 끄기.bat', await get('./helper/stop-helper.bat'));
@@ -2189,7 +2190,7 @@ if ($pick) {
   $raw = 'https://raw.githubusercontent.com/hoe0414hoe0414-ux/debate-pdf-grader/main/helper/'
   try {
     [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
-    foreach ($f in @('install-launcher.ps1', 'grading-helper.ps1')) { Invoke-WebRequest -UseBasicParsing ($raw + $f + '?t=' + [DateTime]::Now.Ticks) -OutFile (Join-Path $pick.FullName ('helper\' + $f)) }
+    foreach ($f in @('install-launcher.ps1', 'grading-helper.ps1', 'chunk-grade.py')) { Invoke-WebRequest -UseBasicParsing ($raw + $f + '?t=' + [DateTime]::Now.Ticks) -OutFile (Join-Path $pick.FullName ('helper\' + $f)) }
   } catch { Write-Host ('최신 도우미 파일을 받지 못했어요: ' + $_.Exception.Message) -ForegroundColor Yellow }
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pick.FullName 'helper\\install-launcher.ps1') -Root $pick.FullName
 } else {
