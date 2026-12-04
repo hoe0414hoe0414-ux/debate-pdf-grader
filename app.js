@@ -2070,12 +2070,14 @@ async function restoreResultsFromFolder() {
   } catch { /* 백업 없음 */ }
   if (!b || b.format !== RESULTS_BACKUP_FORMAT || !Array.isArray(b.files)) { resBackup.state = 'none'; scheduleResultsBackup(); return 'none'; }
   if (!b.files.length) { resBackup.state = 'empty'; scheduleResultsBackup(); return 'empty'; }
-  if ([...state.files.values()].some((f) => f.result)) { resBackup.state = 'skip'; scheduleResultsBackup(); return 'skip'; }
+  // 브라우저에 있는 결과는 그대로 두고, 브라우저에 없는 학급의 결과만 백업에서 채운다 (일부만 남은 경우에도 나머지를 잃지 않도록)
+  const hadLocal = [...state.files.values()].some((f) => f.result);
   let n = 0;
   for (const m of b.files) {
     if (!m || typeof m.name !== 'string' || !m.result || !Array.isArray(m.result.students)) continue;
     const sec = secById(m.sec) || state.sections.find((s) => norm(secName(s)) === norm(m.secName)) || activeSection();
     let f = [...state.files.values()].find((x) => x.sec === sec.id && norm(x.name) === norm(m.name));
+    if (f?.result) continue;
     if (!f) { f = { id: `f${++seq}`, sec: sec.id, file: null, name: m.name, size: Number(m.size) || 0, status: 'pending', result: null, error: '', sig: null, layout: null, abort: null }; state.files.set(f.id, f); }
     if (f.abort) { f.abort.abort(); f.abort = null; }
     const qi = queue.indexOf(f.id); if (qi >= 0) queue.splice(qi, 1);
@@ -2087,12 +2089,13 @@ async function restoreResultsFromFolder() {
     f.sig = fileSig(f);
     n++;
   }
+  if (!n) { resBackup.state = 'skip'; scheduleResultsBackup(); return 'skip'; }
   if (b.imported && typeof b.imported === 'object') { cc.imported = { ...b.imported, ...cc.imported }; saveBridge(); }
-  resBackup.state = 'restored';
+  resBackup.state = hadLocal ? 'skip' : 'restored';
   sortFiles();
   invalidate('files', 'results', 'badges', 'sectabs');
   if (n) toast(`채점 폴더의 결과 백업(${new Date(at).toLocaleString('ko-KR')})에서 학급 ${n}개 채점 결과를 되살렸어요.`);
-  return 'restored';
+  return resBackup.state;
 }
 
 // 결과만 있고 PDF가 없는 학급은 채점 폴더의 요청 PDF(채점요청/<요청>/pdf/…)를 찾아 붙인다
