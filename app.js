@@ -1938,17 +1938,28 @@ function importResult(obj, sourceName = '') {
   const known = res.files.some((rf) => (rf.sectionId && secById(rf.sectionId)) || state.sections.some((s) => norm(secName(s)) === norm(rf.section)) || reqMap?.get(rf.fileId));
   if (!known && state.sections.every((s) => !s.criteria.length)) throw new Error('채점 기준(설정)이 비어 있어요. 먼저 ‘채점 폴더 연결’이나 설정 화면의 ‘설정 불러오기’(채점요청\\설정백업.json)로 설정을 되살린 뒤 결과를 불러와 주세요.');
   let filesDone = 0, students = 0, unknownSec = 0;
+  const newSecs = [];
   const doneIds = new Set();
+  const filled = new Set(); // 이번 불러오기에서 채운 학급(앱 안의 id)
   for (const rf of res.files) {
     doneIds.add(rf.fileId);
     // 영역 찾기: 이번 요청의 영역 id → 영역 이름 → 지금 보고 있는 영역
     let sec = (rf.sectionId && secById(rf.sectionId)) || state.sections.find((s) => norm(secName(s)) === norm(rf.section));
     const fromReq = reqMap?.get(rf.fileId);
     if (!sec && fromReq) sec = secById(fromReq.sectionId);
+    // 영역을 못 찾으면 지금 영역에 섞지 않고, 결과에 적힌 영역 이름으로 새 영역을 만든다 (예: 1차시 결과가 2차시 영역에 섞이던 문제)
+    if (!sec && rf.section.trim() && state.sections.length < MAX_SECTIONS) {
+      sec = makeSection(rf.section.trim());
+      state.sections.push(sec);
+      persist();
+      newSecs.push(secName(sec));
+    }
     if (!sec) { sec = activeSection(); unknownSec++; }
-    // 파일 찾기: 같은 요청의 fileId → 같은 영역의 같은 파일 이름 → 새로 만들기(결과만 있는 학급)
+    // 파일 찾기: 같은 요청의 fileId → 같은 영역의 같은 파일 이름 → 다른 영역에 잘못 들어간 같은 파일(옮김) → 새로 만들기(결과만 있는 학급)
     let f = fromReq && state.files.get(rf.fileId);
     if (!f) f = [...state.files.values()].find((x) => x.sec === sec.id && norm(x.name) === norm(rf.name));
+    // 옮기는 건 같은 결과(requestId)로 잘못 들어간 학급만 — 이번에 이미 채운 학급이나 다른 영역의 같은 이름 학급은 건드리지 않음
+    if (!f && rf.name) { f = [...state.files.values()].find((x) => norm(x.name) === norm(rf.name) && !filled.has(x.id) && x.result?.requestId === res.requestId); if (f) f.sec = sec.id; }
     if (!f) {
       const id = `f${++seq}`;
       f = { id, sec: sec.id, file: null, name: rf.name || `학급 ${id}`, size: 0, status: 'pending', result: null, error: '', sig: null, layout: null };
@@ -1956,17 +1967,19 @@ function importResult(obj, sourceName = '') {
     }
     if (f.abort) { f.abort.abort(); f.abort = null; }
     const qi = queue.indexOf(f.id); if (qi >= 0) queue.splice(qi, 1);
-    const crit = sec.criteria;
+    // 새로 만든 영역처럼 채점 기준이 없으면 Claude가 적은 항목 점수·총점을 그대로 쓴다 (0점이 되지 않게)
+    const crit = sec.criteria.length ? sec.criteria : null;
     const rb = rubricOf(sec);
     const sts = rf.students.map((s, i) => {
       const pick = (c, k) => s.scores.find((x) => x.name === c.name) || s.scores.find((x) => norm(x.name) === norm(c.name)) || (s.scores.length === crit.length ? s.scores[k] : null);
-      const scores = crit.map((c, k) => { const x = pick(c, k); return { name: c.name, points: c.points, score: x?.score ?? null, comment: x?.comment || '', deductions: x?.deductions || [], answer: x?.answer || '' }; });
+      const scores = crit ? crit.map((c, k) => { const x = pick(c, k); return { name: c.name, points: c.points, score: x?.score ?? null, comment: x?.comment || '', deductions: x?.deductions || [], answer: x?.answer || '' }; })
+        : s.scores.map((x) => ({ name: x.name, points: null, score: x.score ?? null, comment: x.comment || '', deductions: x.deductions || [], answer: x.answer || '' }));
       const pages = s.pages;
       const base = { idx: i + 1, blank: s.status === 'blank', pages, pageLabel: pages.length ? (pages.length === 1 ? `${pages[0]}쪽` : `${pages[0]}~${pages[pages.length - 1]}쪽`) : '', studentId: s.studentId, idWritten: s.studentIdWritten || '', name: s.name, mode: 'claude', textPreview: s.comment, comment: s.comment, answer: s.answer };
       if (s.status === 'unreadable') return { ...base, status: 'fail', reason: s.comment || '글씨를 판독할 수 없어요 (Claude)', scores, total: null };
       let total;
       if (s.status === 'blank') total = rb.blank ?? rb.floor ?? s.total ?? 0; // 백지: 기준의 백지 점수 → 최저점 → Claude가 적은 총점
-      else total = scores.every((x) => x.score != null) ? computeTotal(rb, scores.map((x) => x.score)) : s.total;
+      else total = crit && scores.every((x) => x.score != null) ? computeTotal(rb, scores.map((x) => x.score)) : s.total;
       return { ...base, status: total == null ? 'fail' : 'success', reason: total == null ? '점수가 비어 있어요' : '', scores, total };
     });
     const ok = sts.filter((x) => x.status === 'success').length;
@@ -1977,6 +1990,7 @@ function importResult(obj, sourceName = '') {
     f.sig = fileSig(f);
     f.edits = null;
     doneIds.add(f.id);
+    filled.add(f.id);
     filesDone++; students += sts.length;
   }
   sortFiles();
@@ -1985,7 +1999,7 @@ function importResult(obj, sourceName = '') {
   for (const p of cc.pending) if (p.id === res.requestId && p.left) p.left = p.left.filter((id) => !doneIds.has(id));
   cc.pending = cc.pending.filter((p) => p.id !== res.requestId || (p.left && p.left.length));
   saveBridge();
-  toast(`Claude 채점 결과를 불러왔어요. (학급 ${filesDone}개 · 학생 ${students}명)${unknownSec ? ` · 영역을 못 찾은 ${unknownSec}개는 ‘${secName(activeSection())}’에 넣었어요` : ''}`);
+  toast(`Claude 채점 결과를 불러왔어요. (학급 ${filesDone}개 · 학생 ${students}명)${newSecs.length ? ` · 설정에 없던 영역 ${newSecs.map((n) => `‘${n}’`).join(', ')}을(를) 새로 만들어 넣었어요(채점 기준은 설정에서 확인)` : ''}${unknownSec ? ` · 영역을 못 찾은 ${unknownSec}개는 ‘${secName(activeSection())}’에 넣었어요` : ''}`);
   return res;
 }
 async function importResultFiles(list) {
@@ -2020,9 +2034,16 @@ async function newestFolderSettings() {
       if (imp.sections.some((x) => x.criteriaText.trim())) best = { imp, at: file.lastModified, from };
     } catch { /* 읽을 수 없는 파일은 건너뜀 */ }
   };
+  // 설정백업.json을 먼저 본다. 채점 요청(request.json)에는 그때 보낸 학급의 영역만 들어 있어 영역이 빠질 수 있으므로,
+  // 백업보다 최근이면서 백업의 영역을 모두 가진 요청만 백업 대신 쓴다 (백업이 없으면 가장 최근 요청)
+  try { await consider(await root.getFileHandle(BACKUP_NAME), '설정 백업'); } catch { /* 없음 */ }
+  const backup = best;
+  const names = (b) => new Set(b.imp.sections.map((x) => norm(x.name)));
   for await (const [name, h] of root.entries()) {
-    if (h.kind === 'file' && name === BACKUP_NAME) await consider(h, '설정 백업');
-    else if (h.kind === 'directory') { try { await consider(await h.getFileHandle('request.json'), `채점 요청 ${name}`); } catch { /* 없음 */ } }
+    if (h.kind !== 'directory') continue;
+    const prev = best;
+    try { await consider(await h.getFileHandle('request.json'), `채점 요청 ${name}`); } catch { /* 없음 */ }
+    if (backup && best !== prev) { const have = names(best); if (![...names(backup)].every((n) => have.has(n))) best = prev; }
   }
   return best;
 }
@@ -2131,6 +2152,18 @@ async function installHelper() {
     await bridge.writeFile(cc.dir, '채점 도우미 끄기.bat', await get('./helper/stop-helper.bat'));
   } catch (e) { console.warn('도우미 파일을 넣지 못함', e); }
 }
+// 고른 폴더가 채점 폴더 안의 ‘채점요청’ 폴더인지 (그 안에 또 ‘채점요청’이 없고, 요청 폴더나 설정백업.json이 바로 들어 있음)
+async function isRequestsFolder(h) {
+  try {
+    if (h.name === bridge.REQUESTS_DIR) return true;
+    let inner = false, looks = false;
+    for await (const [name, e] of h.entries()) {
+      if (name === bridge.REQUESTS_DIR && e.kind === 'directory') inner = true;
+      if ((e.kind === 'file' && (name === BACKUP_NAME || name === 'helper.json')) || (e.kind === 'directory' && /^\d{8}-\d{6}$/.test(name))) looks = true;
+    }
+    return looks && !inner;
+  } catch { return false; }
+}
 // 채점 폴더 연결 (Chrome/Edge)
 async function connectFolder() {
   if (!bridge.folderSupported()) { toast('이 브라우저는 폴더 연결을 지원하지 않아요. 크롬이나 엣지에서 열어 주세요.'); return; }
@@ -2140,6 +2173,8 @@ async function connectFolder() {
       if (cc.perm === 'granted') { await installHelper(); appBeat(); renderClaude(); pollFolder(); return; }
     }
     const h = await window.showDirectoryPicker({ id: 'dpg-grading', mode: 'readwrite' });
+    // ‘채점요청’ 폴더 안쪽을 고르면 빈 곳을 보게 된다 → 한 단계 위 폴더를 고르라고 알려 주고 연결하지 않는다
+    if (await isRequestsFolder(h)) { toast(`‘${h.name}’은(는) 안쪽 폴더예요. 한 단계 위 폴더(예: ‘수행평가2 업로드파일’)를 골라 주세요.`); renderClaude(); return; }
     cc.dir = h; cc.perm = await bridge.dirPermission(h, true);
     await bridge.saveDirHandle(h);
     if (cc.perm === 'granted') { await installHelper(); appBeat(); restoreTried = false; resBackup.checked = false; await restoreFromFolder(); backupToFolder(); }
