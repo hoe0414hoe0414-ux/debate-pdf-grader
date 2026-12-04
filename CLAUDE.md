@@ -22,6 +22,8 @@
 
 자동 백업: `persist()`마다(1.5초 뒤) 연결한 채점 폴더에 `채점요청/설정백업.json`(= `toSettingsFile()` 그대로, 빈 설정이면 쓰지 않음). 설정이 비어 있을 때 폴더가 연결되면 `restoreFromFolder()`가 설정백업.json·request.json 중 최신 것으로 되살리고, 결과(result.json)와 PDF(요청 폴더 pdf/)도 다시 붙인다. `fromSettingsFile()`은 request.json도 받는다. 설정 양식을 바꾸면 백업도 같은 양식이므로 따로 고칠 것 없음.
 
+결과 백업(v22): 결과가 바뀔 때마다(2초 뒤) `채점요청/결과백업.json` = `{format:'dpg-results-backup', version:1, savedAt, imported(=cc.imported), files[]=metaOf(f)+secName}`(PDF 원본은 빼고, 직접 고친 점수 `edits` 포함). 폴더를 연결하면 브라우저 저장본을 다 읽은 뒤(`filesLoadedP`) `restoreResultsFromFolder()`가 먼저 확인: 브라우저에 없는 학급의 결과만 이 백업에서 채움(브라우저에 있는 결과는 그대로, 일부만 남은 경우도 나머지 복구). 백업이 빈 목록이면(사용자가 모두 지움) 되살리지 않음. 백업도 없고 결과도 없으면 `cc.imported`를 무시하고 폴더의 result*.json을 모두 다시 불러옴. 확인 전에는 백업을 쓰지 않고, 원래 비어 있던 목록으로는 쓰지 않음(사용자가 지운 경우만 빈 백업). IndexedDB 저장은 결과(meta)와 PDF(blob)를 따로 해서 PDF 공간 부족이 결과 저장을 막지 않게 함. 폴더 연결이 끊기면 업로드·결과 화면에 ‘채점 폴더 연결/다시 허용’ 안내(`renderFolderNotice()`). 구글 드라이브 백업(사장님 요청): 도우미가 1분마다(+꺼질 때) PC용 Google Drive의 `내 드라이브`(`My Drive`, 아무 드라이브 문자)를 찾아 `토론 PDF 채점기 백업\`에 설정백업.json·결과백업.json·`날짜별\결과백업-YYYYMMDD.json`·`채점요청\<id>\{request,result*}.json`을 복사(PDF·이미지는 안 올림). helper.json의 `gdrive`로 앱에 켜짐/꺼짐 표시.
+
 참고: 결과표 항목·채점 방식(배점식/감점식, 만점, 최저점, 백지 점수)은 `criteriaText`에서 매번 다시 해석하므로 설정 파일에 따로 저장하지 않는다. 올린 PDF·채점 결과·직접 고친 점수는 브라우저 IndexedDB `dpg-data`(meta/blob)에 자동 저장되며 설정 파일에 들어가지 않는다(GitHub에도 저장 안 함).
 
 ## Claude 채점 요청/결과 양식 (반드시 함께 수정)

@@ -10,6 +10,40 @@ $root = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path (Join-Path $root '채점요청'))) { $root = $PSScriptRoot }
 $req = Join-Path $root '채점요청'
 New-Item -ItemType Directory -Force -Path $req | Out-Null
+# 구글 드라이브 백업: PC용 Google Drive가 설치돼 있으면 ‘내 드라이브\토론 PDF 채점기 백업’에 설정·결과 파일(JSON)을 복사한다.
+#  (학생 답안 PDF·이미지는 올리지 않음. 날짜별 결과 백업도 하루 하나씩 남김)
+function Find-GDrive {
+  $cands = @()
+  foreach ($dr in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) { $cands += (Join-Path $dr.Root 'My Drive'); $cands += (Join-Path $dr.Root '내 드라이브') }
+  $cands += (Join-Path $env:USERPROFILE 'My Drive'); $cands += (Join-Path $env:USERPROFILE '내 드라이브')
+  foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c)) { return $c } }
+  return $null
+}
+function Copy-IfNewer($src, $dst) {
+  if (-not (Test-Path -LiteralPath $src)) { return }
+  if ((Test-Path -LiteralPath $dst) -and ((Get-Item -LiteralPath $dst).LastWriteTime -ge (Get-Item -LiteralPath $src).LastWriteTime)) { return }
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+  Copy-Item -LiteralPath $src -Destination $dst -Force
+}
+$gdrive = $null; $lastCloud = [datetime]::MinValue
+function Sync-Cloud {
+  $script:lastCloud = Get-Date
+  $g = Find-GDrive
+  $script:gdrive = $g
+  if (-not $g) { return }
+  try {
+    $dest = Join-Path $g '토론 PDF 채점기 백업'
+    foreach ($n in @('설정백업.json', '결과백업.json')) { Copy-IfNewer (Join-Path $req $n) (Join-Path $dest $n) }
+    $rb = Join-Path $req '결과백업.json'
+    if (Test-Path -LiteralPath $rb) { Copy-IfNewer $rb (Join-Path $dest ('날짜별\결과백업-' + (Get-Item -LiteralPath $rb).LastWriteTime.ToString('yyyyMMdd') + '.json')) }
+    foreach ($d in (Get-ChildItem -LiteralPath $req -Directory -ErrorAction SilentlyContinue)) {
+      foreach ($f in (Get-ChildItem -LiteralPath $d.FullName -File -Filter '*.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'result*.json' -or $_.Name -eq 'request.json' })) {
+        Copy-IfNewer $f.FullName (Join-Path $dest ('채점요청\' + $d.Name + '\' + $f.Name))
+      }
+    }
+  } catch { Write-Host ('구글 드라이브 백업 실패: ' + $_.Exception.Message) -ForegroundColor Yellow }
+}
+
 # Claude Code(claude) 찾기: PATH → 공식 설치 위치 → npm → Claude 데스크톱 앱에 들어 있는 Claude Code
 function Find-Claude {
   $c = Get-Command claude -ErrorAction SilentlyContinue
@@ -43,7 +77,7 @@ function Invoke-Grade($d, $prompt, $log) {
   try {
     $proc = Start-Process -FilePath $claude -ArgumentList $argLine -WorkingDirectory $d -WindowStyle Hidden -PassThru -RedirectStandardOutput "$d\$log.log" -RedirectStandardError "$d\$log.err.log"
     while (-not $proc.HasExited) {
-      Write-Json (Join-Path $req 'helper.json') @{ at = (Get-Date).ToString('o'); claude = $true; claudePath = $claude; busy = $name; minutes = [int]((Get-Date) - $t0).TotalMinutes }
+      Write-Json (Join-Path $req 'helper.json') @{ at = (Get-Date).ToString('o'); claude = $true; claudePath = $claude; busy = $name; minutes = [int]((Get-Date) - $t0).TotalMinutes; gdrive = $gdrive }
       Start-Sleep -Seconds 5
     }
   } catch { Add-Content -Path "$d\$log.err.log" -Value ("도우미가 Claude를 실행하지 못함: " + $_.Exception.Message) -Encoding UTF8 }
@@ -61,10 +95,11 @@ while ($true) {
   }
   $now = Get-Date
   $gone = if ($appAt -and $appAt -gt $started) { ($closed -and ($now - $appAt).TotalSeconds -gt 25) -or (($now - $appAt).TotalMinutes -gt 3) } else { ($now - $started).TotalMinutes -gt 10 }
-  if ($gone) { Write-Host '프로그램이 닫혀 도우미도 끕니다.'; Remove-Item (Join-Path $req 'helper.json') -ErrorAction SilentlyContinue; break }
+  if (((Get-Date) - $lastCloud).TotalSeconds -gt 60) { Sync-Cloud }
+  if ($gone) { Sync-Cloud; Write-Host '프로그램이 닫혀 도우미도 끕니다.'; Remove-Item (Join-Path $req 'helper.json') -ErrorAction SilentlyContinue; break }
   # 아직 못 찾았으면 30초마다 다시 찾는다 (도우미를 다시 켜지 않아도 설치 후 바로 쓰임)
   if (-not $claude -and ((Get-Date) - $lastFind).TotalSeconds -gt 30) { $claude = Find-Claude; $lastFind = Get-Date; if ($claude) { Write-Host "Claude Code 찾음: $claude" } }
-  Write-Json (Join-Path $req 'helper.json') @{ at = (Get-Date).ToString('o'); claude = [bool]$claude; claudePath = $claude; error = $(if ($claude) { $null } else { 'nocli' }) }
+  Write-Json (Join-Path $req 'helper.json') @{ at = (Get-Date).ToString('o'); claude = [bool]$claude; claudePath = $claude; error = $(if ($claude) { $null } else { 'nocli' }); gdrive = $gdrive }
   if ($claude) {
     # 기다리는 요청 중 가장 최근 것만 채점하고, 그보다 오래된 것은 건너뜀 (같은 PDF를 여러 번 보낸 경우)
     $waiting = @(Get-ChildItem -Path $req -Directory | Sort-Object Name -Descending | Where-Object { $d = $_.FullName; (Test-Path "$d\request.json") -and -not (Test-Path "$d\result.json") -and -not (Test-Path "$d\.done") -and -not (Test-Path "$d\.running") -and -not (Test-Path "$d\.failed") -and -not (Test-Path "$d\.skipped") })

@@ -783,6 +783,7 @@ function renderResults() {
   const body = $('#result-body');
   const sel = validResult();
   $('#export-csv').hidden = !state.files.size;
+  renderFolderNotice();
 
   const anyStale = state.order.some((id) => isStale(state.files.get(id)));
   const notice = $('#results-notice');
@@ -1933,6 +1934,9 @@ const norm = (x) => String(x || '').replace(/\s+/g, '').toLowerCase();
 function importResult(obj, sourceName = '') {
   const res = bridge.normalizeResult(obj);
   const reqMap = cc.requests.get(res.requestId);
+  // 설정(평가 영역·채점 기준)이 비어 있는데 결과의 영역을 하나도 못 찾으면, 모든 학급이 한 영역에 섞이고 점수가 0이 된다 → 먼저 설정을 되살리게 한다
+  const known = res.files.some((rf) => (rf.sectionId && secById(rf.sectionId)) || state.sections.some((s) => norm(secName(s)) === norm(rf.section)) || reqMap?.get(rf.fileId));
+  if (!known && state.sections.every((s) => !s.criteria.length)) throw new Error('채점 기준(설정)이 비어 있어요. 먼저 ‘채점 폴더 연결’이나 설정 화면의 ‘설정 불러오기’(채점요청\\설정백업.json)로 설정을 되살린 뒤 결과를 불러와 주세요.');
   let filesDone = 0, students = 0, unknownSec = 0;
   const doneIds = new Set();
   for (const rf of res.files) {
@@ -1994,7 +1998,8 @@ async function importResultFiles(list) {
 
 // ── 설정 백업·되살리기 (채점 폴더) ─────────────────────────────────────────
 const BACKUP_NAME = '설정백업.json';
-const settingsEmpty = () => state.sections.every((x) => !x.criteriaText.trim() && !(store.get(draftKey(x.id)) || '').trim());
+// 저장한 채점 기준이 하나도 없으면 빈 설정으로 본다 (쓰다 만 임시 글만 있어도 폴더의 좋은 설정을 되살리고, 그런 설정으로 백업을 덮지 않음)
+const settingsEmpty = () => state.sections.every((x) => !x.criteriaText.trim());
 async function backupToFolder() {
   try {
     if (!cc.dir || cc.perm !== 'granted' || settingsEmpty()) return; // 빈 설정으로 좋은 백업을 덮지 않는다
@@ -2036,6 +2041,64 @@ async function restoreFromFolder(force = false) {
   toast(`채점 폴더의 ${b.from}(${new Date(b.at).toLocaleString('ko-KR')})에서 설정을 되살렸어요. (평가 영역 ${b.imp.sections.length}개)`);
   return true;
 }
+// ── 채점 결과 백업 (채점 폴더의 채점요청/결과백업.json) ─────────────────────────
+// 브라우저 저장(IndexedDB)이 지워져도 폴더만 다시 연결하면 채점 결과·직접 고친 점수가 그대로 돌아온다. PDF 원본은 넣지 않음(요청 폴더 pdf/에서 다시 붙임).
+const RESULTS_BACKUP = '결과백업.json';
+const RESULTS_BACKUP_FORMAT = 'dpg-results-backup';
+const resBackup = { timer: 0, sig: '', checked: false, state: 'none' };
+function scheduleResultsBackup() { clearTimeout(resBackup.timer); resBackup.timer = setTimeout(backupResultsToFolder, 2000); }
+async function backupResultsToFolder() {
+  try {
+    // 폴더 백업을 먼저 확인하기 전에는 쓰지 않는다 (지워진 브라우저의 빈 목록으로 좋은 백업을 덮지 않도록)
+    if (!cc.dir || cc.perm !== 'granted' || !resBackup.checked) return;
+    const files = [...state.files.values()].filter((f) => f.result).map((f) => ({ ...metaOf(f), hasFile: undefined, secName: secName(secById(f.sec)) }));
+    const sig = JSON.stringify(files);
+    if (sig === resBackup.sig) return;
+    if (!files.length && (!resBackup.sig || resBackup.sig === '[]')) return; // 결과를 지운 게 아니라 원래 비어 있으면 쓰지 않음
+    await bridge.writeFile(cc.dir, `${bridge.REQUESTS_DIR}/${RESULTS_BACKUP}`, JSON.stringify({ format: RESULTS_BACKUP_FORMAT, version: 1, savedAt: new Date().toISOString(), imported: cc.imported, files }));
+    resBackup.sig = sig;
+  } catch (e) { console.warn('결과 백업 실패', e); }
+}
+// 브라우저에 채점 결과가 하나도 없을 때 폴더의 결과 백업으로 되살린다. 반환: 'restored' | 'empty'(모두 지운 백업) | 'skip' | 'none'(백업 없음)
+async function restoreResultsFromFolder() {
+  if (resBackup.checked || !cc.dir || cc.perm !== 'granted') return resBackup.state;
+  resBackup.checked = true;
+  let b = null, at = 0;
+  try {
+    const fh = await (await cc.dir.getDirectoryHandle(bridge.REQUESTS_DIR)).getFileHandle(RESULTS_BACKUP);
+    const file = await fh.getFile(); at = file.lastModified;
+    b = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+  } catch { /* 백업 없음 */ }
+  if (!b || b.format !== RESULTS_BACKUP_FORMAT || !Array.isArray(b.files)) { resBackup.state = 'none'; scheduleResultsBackup(); return 'none'; }
+  if (!b.files.length) { resBackup.state = 'empty'; scheduleResultsBackup(); return 'empty'; }
+  // 브라우저에 있는 결과는 그대로 두고, 브라우저에 없는 학급의 결과만 백업에서 채운다 (일부만 남은 경우에도 나머지를 잃지 않도록)
+  const hadLocal = [...state.files.values()].some((f) => f.result);
+  let n = 0;
+  for (const m of b.files) {
+    if (!m || typeof m.name !== 'string' || !m.result || !Array.isArray(m.result.students)) continue;
+    const sec = secById(m.sec) || state.sections.find((s) => norm(secName(s)) === norm(m.secName)) || activeSection();
+    let f = [...state.files.values()].find((x) => x.sec === sec.id && norm(x.name) === norm(m.name));
+    if (f?.result) continue;
+    if (!f) { f = { id: `f${++seq}`, sec: sec.id, file: null, name: m.name, size: Number(m.size) || 0, status: 'pending', result: null, error: '', sig: null, layout: null, abort: null }; state.files.set(f.id, f); }
+    if (f.abort) { f.abort.abort(); f.abort = null; }
+    const qi = queue.indexOf(f.id); if (qi >= 0) queue.splice(qi, 1);
+    f.result = m.result;
+    f.status = m.status === 'fail' ? 'fail' : 'success';
+    f.error = String(m.error || '');
+    f.layout = m.layout ?? f.layout ?? null;
+    f.edits = m.edits || null;
+    f.sig = fileSig(f);
+    n++;
+  }
+  if (!n) { resBackup.state = 'skip'; scheduleResultsBackup(); return 'skip'; }
+  if (b.imported && typeof b.imported === 'object') { cc.imported = { ...b.imported, ...cc.imported }; saveBridge(); }
+  resBackup.state = hadLocal ? 'skip' : 'restored';
+  sortFiles();
+  invalidate('files', 'results', 'badges', 'sectabs');
+  if (n) toast(`채점 폴더의 결과 백업(${new Date(at).toLocaleString('ko-KR')})에서 학급 ${n}개 채점 결과를 되살렸어요.`);
+  return resBackup.state;
+}
+
 // 결과만 있고 PDF가 없는 학급은 채점 폴더의 요청 PDF(채점요청/<요청>/pdf/…)를 찾아 붙인다
 const pdfTried = new Set();
 async function attachPdfsFromFolder() {
@@ -2079,7 +2142,7 @@ async function connectFolder() {
     const h = await window.showDirectoryPicker({ id: 'dpg-grading', mode: 'readwrite' });
     cc.dir = h; cc.perm = await bridge.dirPermission(h, true);
     await bridge.saveDirHandle(h);
-    if (cc.perm === 'granted') { await installHelper(); appBeat(); restoreTried = false; await restoreFromFolder(); backupToFolder(); }
+    if (cc.perm === 'granted') { await installHelper(); appBeat(); restoreTried = false; resBackup.checked = false; await restoreFromFolder(); backupToFolder(); }
     toast(`‘${h.name}’ 폴더에 연결했어요.`);
   } catch (e) { if (e?.name !== 'AbortError') toast('폴더를 연결하지 못했어요.'); }
   renderClaude(); pollFolder();
@@ -2094,7 +2157,7 @@ async function pollFolder() {
       const d = await cc.dir.getDirectoryHandle(bridge.REQUESTS_DIR);
       const hf = await (await d.getFileHandle('helper.json')).getFile();
       cc.helperAt = hf.lastModified;
-      try { const hj = JSON.parse((await hf.text()).replace(/^\uFEFF/, '')); cc.helperErr = hj.error || ''; cc.helperBusy = hj.busy ? { id: hj.busy, minutes: hj.minutes || 0 } : null; } catch { cc.helperErr = ''; cc.helperBusy = null; }
+      try { const hj = JSON.parse((await hf.text()).replace(/^\uFEFF/, '')); cc.helperErr = hj.error || ''; cc.gdrive = hj.gdrive || ''; cc.helperBusy = hj.busy ? { id: hj.busy, minutes: hj.minutes || 0 } : null; } catch { cc.helperErr = ''; cc.helperBusy = null; }
     } catch { cc.helperAt = 0; cc.helperErr = ''; }
     for (const p of cc.pending) {
       try {
@@ -2105,10 +2168,14 @@ async function pollFolder() {
     // 도우미가 건너뛴 예전 요청(같은 PDF를 여러 번 보낸 경우)은 목록에서 뺀다
     const skipped = cc.pending.filter((p) => cc.progress[p.id]?.state === 'skipped').map((p) => p.id);
     if (skipped.length) { cc.pending = cc.pending.filter((p) => !skipped.includes(p.id)); saveBridge(); }
-    const firstRun = !Object.keys(cc.imported).length; // 처음(또는 브라우저 데이터가 지워진 뒤)에는 오래된 결과도 모두 불러온다
+    await filesLoadedP;
+    const backupState = await restoreResultsFromFolder();
+    // 처음이거나, 브라우저에 채점 결과가 하나도 없고 폴더 결과 백업도 없으면(브라우저 데이터가 지워진 경우) 오래된 결과도 모두 불러온다
+    const lost = backupState === 'none' && ![...state.files.values()].some(isClaude);
+    const firstRun = !Object.keys(cc.imported).length || lost;
     for (const r of (await bridge.findResults(cc.dir)).sort((a, b) => a.file.lastModified - b.file.lastModified)) { // 오래된 결과부터 → 최신 결과가 남음
       const key = `${r.requestId}/${r.name}`;
-      if (cc.imported[key] >= r.file.lastModified) continue;
+      if (!lost && cc.imported[key] >= r.file.lastModified) continue;
       if (!cc.pending.some((p) => p.id === r.requestId) && cc.imported[key] == null && !firstRun && Date.now() - r.file.lastModified > 7 * 864e5) continue; // 오래된 남의 결과는 건너뜀
       cc.imported[key] = r.file.lastModified;
       saveBridge();
@@ -2122,6 +2189,22 @@ async function pollFolder() {
   } catch (e) { console.warn(e); }
   renderClaude();
   if (!document.hidden) cc.timer = setTimeout(pollFolder, cc.pending.length ? 3000 : 10000);
+}
+
+// 채점 폴더 연결이 끊겼을 때(브라우저 데이터가 지워졌거나 브라우저를 다시 켜서 허용이 풀림) 크게 알려 준다
+function renderFolderNotice() {
+  if (!bridge.folderSupported()) return;
+  const off = !(cc.dir && cc.perm === 'granted');
+  const btn = `<button type="button" class="btn small" data-act="connect-folder">${cc.dir ? '폴더 다시 허용' : '채점 폴더 연결'}</button>`;
+  const html = !off ? ''
+    : ![...state.files.values()].some((f) => f.result)
+      ? `<span><b>지난 채점 결과가 안 보이나요?</b> 채점 폴더(예: ‘수행평가2 업로드파일’)를 ${cc.dir ? '다시 허용' : '연결'}하면 폴더에 남아 있는 설정·채점 결과·답안지를 자동으로 되살려요.</span>${btn}`
+      : `<span>채점 폴더 연결이 끊겼어요. ${cc.dir ? '다시 허용' : '연결'}해야 결과가 폴더에 백업되고 Claude 채점이 이어져요.</span>${btn}`;
+  for (const id of ['#files-folder-notice', '#results-folder-notice']) {
+    const el = $(id);
+    if (!el || el.dataset.h === html) continue;
+    el.innerHTML = html; el.dataset.h = html; el.hidden = !html;
+  }
 }
 
 const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? '방금' : m < 60 ? `${m}분 전` : `${Math.round(m / 60)}시간 전`; };
@@ -2152,6 +2235,7 @@ function renderClaude() {
     if (helperOn && cc.helperErr === 'nocli') lines.push(`<span class="bad">● 채점 도우미는 켜졌지만 이 PC에서 Claude Code를 찾지 못했어요.</span><br><span>설치: 시작 메뉴에서 <b>PowerShell</b>을 열고 <code>irm https://claude.ai/install.ps1 | iex</code> 를 붙여 넣고 Enter → 끝나면 <code>claude</code> 입력 후 Enter → 화면 안내대로 Claude 계정으로 로그인 → 창 닫기. 설치되면 30초 안에 도우미가 알아서 찾아 채점을 시작해요.</span>`);
     else if (helperOn && cc.helperErr) lines.push(`<span class="bad">● 채점 도우미: ${esc(cc.helperErr === 'Claude Code가 설치되어 있지 않아요' ? '예전 도우미예요. ‘바탕화면 아이콘 만들기’를 다시 실행해 주세요.' : cc.helperErr)}</span>`);
     else lines.push(helperOn ? (cc.helperBusy ? `<span class="ok">● 채점 도우미가 Claude로 채점하는 중이에요 (${cc.helperBusy.minutes}분째) — 창을 닫지 말고 기다려 주세요</span>` : '<span class="ok">● 채점 도우미 켜짐(백그라운드) — ‘Claude 채점 시작’만 누르면 자동으로 채점해요</span>') : `<span class="muted">○ 채점 도우미가 꺼져 있어요. 바탕화면 ‘토론 PDF 채점기’로 프로그램을 열면 같이 켜져요. 처음이라면 연결한 폴더의 <b>‘채점 도우미 켜기.bat’을 한 번</b> 더블클릭해 바로가기를 바꿔 주세요.</span>`);
+    if (helperOn) lines.push(cc.gdrive ? `<span class="ok">● 구글 드라이브 백업 켜짐 — 설정·채점 결과를 ‘${esc(cc.gdrive)}\\토론 PDF 채점기 백업’에 1분마다 복사해요</span>` : '<span class="muted">○ 구글 드라이브 백업 꺼짐 — PC용 Google Drive를 설치하고 로그인하면 설정·채점 결과를 자동으로 드라이브에도 복사해요</span>');
   }
   for (const p of cc.pending.slice(-3).reverse()) {
     const pr = cc.progress[p.id];
@@ -2159,6 +2243,7 @@ function renderClaude() {
     lines.push(`<span>요청 ${esc(p.id)} · PDF ${p.files}개 · ${ago(p.at)} · ${st}</span>`);
   }
   $('#cc-status').innerHTML = lines.join('<br>');
+  renderFolderNotice();
 }
 
 // 프로그램이 열려 있다는 신호 → 도우미는 이 신호가 끊기면(창을 닫으면) 같이 꺼진다
@@ -2223,6 +2308,7 @@ function initClaude() {
   window.addEventListener('pagehide', () => { appBeat(true); });
   window.addEventListener('pageshow', (e) => { if (e.persisted) appBeat(); });
   $('#cc-connect').addEventListener('click', connectFolder);
+  document.addEventListener('click', (e) => { if (e.target.closest?.('[data-act="connect-folder"]')) connectFolder(); });
   $('#cc-send').addEventListener('click', () => startClaudeGrading(false));
   $('#cc-resend')?.addEventListener('click', () => startClaudeGrading(true));
   const rf = $('#result-file');
@@ -2273,20 +2359,30 @@ async function saveFiles() {
   }
   for (const id of savedMeta.keys()) if (!state.files.has(id)) dels.push(id);
   if (!puts.length && !blobs.length && !dels.length) return;
+  if (puts.length || dels.length) scheduleResultsBackup(); // 결과가 바뀌면 채점 폴더에도 백업
+  const run = (stores, fill) => new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, 'readwrite');
+    fill(tx);
+    tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
+  });
+  // 채점 결과(작음)와 PDF 원본(큼)을 따로 저장한다 → PDF가 공간 부족으로 실패해도 결과는 남는다
   try {
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(['meta', 'blob'], 'readwrite');
-      for (const [, m] of puts) tx.objectStore('meta').put(m);
-      for (const f of blobs) tx.objectStore('blob').put(f.file, f.id);
-      for (const id of dels) { tx.objectStore('meta').delete(id); tx.objectStore('blob').delete(id); }
-      tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
-    });
-    for (const [id, , j] of puts) savedMeta.set(id, j);
-    for (const f of blobs) savedBlob.add(f.id);
-    for (const id of dels) { savedMeta.delete(id); savedBlob.delete(id); }
-  } catch (e) {
-    console.warn(e);
-    toast(e?.name === 'QuotaExceededError' ? '저장 공간이 부족해 일부 PDF가 자동 저장되지 않았어요. 쓰지 않는 파일을 지워 주세요.' : '자동 저장 중 문제가 생겼어요.');
+    if (puts.length || dels.length) {
+      await run(['meta', 'blob'], (tx) => {
+        for (const [, m] of puts) tx.objectStore('meta').put(m);
+        for (const id of dels) { tx.objectStore('meta').delete(id); tx.objectStore('blob').delete(id); }
+      });
+      for (const [id, , j] of puts) savedMeta.set(id, j);
+      for (const id of dels) { savedMeta.delete(id); savedBlob.delete(id); }
+    }
+  } catch (e) { console.warn(e); toast('채점 결과 자동 저장 중 문제가 생겼어요. 채점 폴더를 연결해 두면 폴더에도 백업돼요.'); }
+  for (const f of blobs) {
+    try { await run(['blob'], (tx) => tx.objectStore('blob').put(f.file, f.id)); savedBlob.add(f.id); }
+    catch (e) {
+      console.warn(e);
+      toast(e?.name === 'QuotaExceededError' ? '저장 공간이 부족해 일부 PDF가 자동 저장되지 않았어요(채점 결과는 저장됨). 쓰지 않는 파일을 지워 주세요.' : 'PDF 자동 저장 중 문제가 생겼어요.');
+      break;
+    }
   }
 }
 async function restoreFiles() {
@@ -2323,6 +2419,8 @@ async function restoreFiles() {
 }
 
 // ── 시작 ────────────────────────────────────────────────────────────────
+let filesLoaded;
+const filesLoadedP = new Promise((r) => { filesLoaded = r; }); // 브라우저 저장본을 다 읽은 뒤에 폴더 결과를 맞춘다 (번호 겹침·덮어쓰기 방지)
 persist(); // 예전 설정을 새 형식으로 옮겨 저장
 initSettings();
 initSettingsIO();
@@ -2332,7 +2430,7 @@ initViewer();
 if (!location.hash && state.sections.some((s) => s.criteria.length)) history.replaceState(null, '', '#files');
 route();
 renderBadges();
-restoreFiles().then((n) => { if (n) toast(`지난번에 올린 파일 ${n}개와 채점 결과를 불러왔어요.`); }).catch((e) => console.warn(e));
+restoreFiles().then((n) => { if (n) toast(`지난번에 올린 파일 ${n}개와 채점 결과를 불러왔어요.`); }).catch((e) => console.warn(e)).finally(() => filesLoaded());
 navigator.storage?.persist?.().catch(() => {}); // 브라우저가 저장한 PDF를 임의로 지우지 않도록 요청
 
 // 첫 화면을 그린 뒤 브라우저가 한가할 때 PDF 엔진을 미리 데워 둔다 → 업로드 순간 렉 방지
