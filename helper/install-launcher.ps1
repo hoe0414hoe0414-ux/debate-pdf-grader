@@ -41,9 +41,15 @@ if ($Remove) {
 }
 if (-not (Test-Path $ps1)) { Write-Host "도우미 파일이 없어요: $ps1" -ForegroundColor Red; exit 1 }
 $cmd = 'powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""' + $ps1 + '""'
+# 예전에 특정 크롬 프로필(예: --profile-directory="Profile 3")로 열도록 고쳐 둔 경우 그대로 유지한다
+#  (채점기 자료는 크롬 프로필마다 따로 저장돼서, 다른 프로필로 열리면 자료가 사라진 것처럼 보임)
+$openCmd = "s.Run ""$url"""
+if (Test-Path $vbs) {
+  try { $m = [regex]::Match([IO.File]::ReadAllText($vbs), 'Then (s\.Run .*--profile-directory.*)'); if ($m.Success) { $openCmd = $m.Groups[1].Value.Trim() } } catch {}
+}
 $text = "Set s = CreateObject(""WScript.Shell"")`r`n" +
         "s.Run ""$cmd"", 0, False`r`n" +
-        "If WScript.Arguments.Count = 0 Then s.Run ""$url""`r`n"
+        "If WScript.Arguments.Count = 0 Then $openCmd`r`n"
 [IO.File]::WriteAllText($vbs, $text, [Text.Encoding]::Unicode)   # 한글 경로를 위해 UTF-16
 try {
   Make-Shortcut (Join-Path $env:WINDIR 'System32\wscript.exe') ('"' + $vbs + '"')
