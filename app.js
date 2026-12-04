@@ -1934,6 +1934,9 @@ const norm = (x) => String(x || '').replace(/\s+/g, '').toLowerCase();
 function importResult(obj, sourceName = '') {
   const res = bridge.normalizeResult(obj);
   const reqMap = cc.requests.get(res.requestId);
+  // 설정(평가 영역·채점 기준)이 비어 있는데 결과의 영역을 하나도 못 찾으면, 모든 학급이 한 영역에 섞이고 점수가 0이 된다 → 먼저 설정을 되살리게 한다
+  const known = res.files.some((rf) => (rf.sectionId && secById(rf.sectionId)) || state.sections.some((s) => norm(secName(s)) === norm(rf.section)) || reqMap?.get(rf.fileId));
+  if (!known && state.sections.every((s) => !s.criteria.length)) throw new Error('채점 기준(설정)이 비어 있어요. 먼저 ‘채점 폴더 연결’이나 설정 화면의 ‘설정 불러오기’(채점요청\\설정백업.json)로 설정을 되살린 뒤 결과를 불러와 주세요.');
   let filesDone = 0, students = 0, unknownSec = 0;
   const doneIds = new Set();
   for (const rf of res.files) {
