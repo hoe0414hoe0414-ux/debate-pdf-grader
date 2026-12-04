@@ -1998,7 +1998,8 @@ async function importResultFiles(list) {
 
 // ── 설정 백업·되살리기 (채점 폴더) ─────────────────────────────────────────
 const BACKUP_NAME = '설정백업.json';
-const settingsEmpty = () => state.sections.every((x) => !x.criteriaText.trim() && !(store.get(draftKey(x.id)) || '').trim());
+// 저장한 채점 기준이 하나도 없으면 빈 설정으로 본다 (쓰다 만 임시 글만 있어도 폴더의 좋은 설정을 되살리고, 그런 설정으로 백업을 덮지 않음)
+const settingsEmpty = () => state.sections.every((x) => !x.criteriaText.trim());
 async function backupToFolder() {
   try {
     if (!cc.dir || cc.perm !== 'granted' || settingsEmpty()) return; // 빈 설정으로 좋은 백업을 덮지 않는다
