@@ -1940,6 +1940,7 @@ function importResult(obj, sourceName = '') {
   let filesDone = 0, students = 0, unknownSec = 0;
   const newSecs = [];
   const doneIds = new Set();
+  const filled = new Set(); // 이번 불러오기에서 채운 학급(앱 안의 id)
   for (const rf of res.files) {
     doneIds.add(rf.fileId);
     // 영역 찾기: 이번 요청의 영역 id → 영역 이름 → 지금 보고 있는 영역
@@ -1957,7 +1958,8 @@ function importResult(obj, sourceName = '') {
     // 파일 찾기: 같은 요청의 fileId → 같은 영역의 같은 파일 이름 → 다른 영역에 잘못 들어간 같은 파일(옮김) → 새로 만들기(결과만 있는 학급)
     let f = fromReq && state.files.get(rf.fileId);
     if (!f) f = [...state.files.values()].find((x) => x.sec === sec.id && norm(x.name) === norm(rf.name));
-    if (!f && rf.name) { f = [...state.files.values()].find((x) => norm(x.name) === norm(rf.name)); if (f) f.sec = sec.id; }
+    // 옮기는 건 같은 결과(requestId)로 잘못 들어간 학급만 — 이번에 이미 채운 학급이나 다른 영역의 같은 이름 학급은 건드리지 않음
+    if (!f && rf.name) { f = [...state.files.values()].find((x) => norm(x.name) === norm(rf.name) && !filled.has(x.id) && x.result?.requestId === res.requestId); if (f) f.sec = sec.id; }
     if (!f) {
       const id = `f${++seq}`;
       f = { id, sec: sec.id, file: null, name: rf.name || `학급 ${id}`, size: 0, status: 'pending', result: null, error: '', sig: null, layout: null };
@@ -1965,17 +1967,19 @@ function importResult(obj, sourceName = '') {
     }
     if (f.abort) { f.abort.abort(); f.abort = null; }
     const qi = queue.indexOf(f.id); if (qi >= 0) queue.splice(qi, 1);
-    const crit = sec.criteria;
+    // 새로 만든 영역처럼 채점 기준이 없으면 Claude가 적은 항목 점수·총점을 그대로 쓴다 (0점이 되지 않게)
+    const crit = sec.criteria.length ? sec.criteria : null;
     const rb = rubricOf(sec);
     const sts = rf.students.map((s, i) => {
       const pick = (c, k) => s.scores.find((x) => x.name === c.name) || s.scores.find((x) => norm(x.name) === norm(c.name)) || (s.scores.length === crit.length ? s.scores[k] : null);
-      const scores = crit.map((c, k) => { const x = pick(c, k); return { name: c.name, points: c.points, score: x?.score ?? null, comment: x?.comment || '', deductions: x?.deductions || [], answer: x?.answer || '' }; });
+      const scores = crit ? crit.map((c, k) => { const x = pick(c, k); return { name: c.name, points: c.points, score: x?.score ?? null, comment: x?.comment || '', deductions: x?.deductions || [], answer: x?.answer || '' }; })
+        : s.scores.map((x) => ({ name: x.name, points: null, score: x.score ?? null, comment: x.comment || '', deductions: x.deductions || [], answer: x.answer || '' }));
       const pages = s.pages;
       const base = { idx: i + 1, blank: s.status === 'blank', pages, pageLabel: pages.length ? (pages.length === 1 ? `${pages[0]}쪽` : `${pages[0]}~${pages[pages.length - 1]}쪽`) : '', studentId: s.studentId, idWritten: s.studentIdWritten || '', name: s.name, mode: 'claude', textPreview: s.comment, comment: s.comment, answer: s.answer };
       if (s.status === 'unreadable') return { ...base, status: 'fail', reason: s.comment || '글씨를 판독할 수 없어요 (Claude)', scores, total: null };
       let total;
       if (s.status === 'blank') total = rb.blank ?? rb.floor ?? s.total ?? 0; // 백지: 기준의 백지 점수 → 최저점 → Claude가 적은 총점
-      else total = scores.every((x) => x.score != null) ? computeTotal(rb, scores.map((x) => x.score)) : s.total;
+      else total = crit && scores.every((x) => x.score != null) ? computeTotal(rb, scores.map((x) => x.score)) : s.total;
       return { ...base, status: total == null ? 'fail' : 'success', reason: total == null ? '점수가 비어 있어요' : '', scores, total };
     });
     const ok = sts.filter((x) => x.status === 'success').length;
@@ -1986,6 +1990,7 @@ function importResult(obj, sourceName = '') {
     f.sig = fileSig(f);
     f.edits = null;
     doneIds.add(f.id);
+    filled.add(f.id);
     filesDone++; students += sts.length;
   }
   sortFiles();
