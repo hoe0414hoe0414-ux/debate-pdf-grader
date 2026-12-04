@@ -2020,9 +2020,11 @@ async function newestFolderSettings() {
       if (imp.sections.some((x) => x.criteriaText.trim())) best = { imp, at: file.lastModified, from };
     } catch { /* 읽을 수 없는 파일은 건너뜀 */ }
   };
+  // 설정백업.json이 있으면 그것을 쓴다. 채점 요청(request.json)에는 그때 보낸 학급의 영역만 들어 있어 영역이 빠질 수 있으므로, 백업이 없을 때만 쓴다
+  try { await consider(await root.getFileHandle(BACKUP_NAME), '설정 백업'); } catch { /* 없음 */ }
+  if (best) return best;
   for await (const [name, h] of root.entries()) {
-    if (h.kind === 'file' && name === BACKUP_NAME) await consider(h, '설정 백업');
-    else if (h.kind === 'directory') { try { await consider(await h.getFileHandle('request.json'), `채점 요청 ${name}`); } catch { /* 없음 */ } }
+    if (h.kind === 'directory') { try { await consider(await h.getFileHandle('request.json'), `채점 요청 ${name}`); } catch { /* 없음 */ } }
   }
   return best;
 }
